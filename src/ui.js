@@ -47,59 +47,80 @@ window.TOC.CONSTANTS = {
 // =============================================================================
 
 window.TOC.PositionManager = class PositionManager {
+    #positionKey;
+    #collapsedKey;
+    #sizeKey;
+
     constructor(storageKey) {
-        this.storageKey = storageKey;
-        this.collapsedKey = storageKey + "-collapsed";
-        this.sizeKey = storageKey + "-size";
+        const allowedKeys = Object.keys(DEFAULT_THEMES).map(platform => platform + "-toc-position");
+        const key = allowedKeys.includes(storageKey) ? storageKey : null;
+        this.#positionKey = key;
+        this.#collapsedKey = key && key + "-collapsed";
+        this.#sizeKey = key && key + "-size";
+    }
+
+    #read(key) {
+        if (!key) return null;
+        try {
+            return JSON.parse(localStorage.getItem(key));
+        } catch (e) {
+            return null;
+        }
+    }
+
+    #write(key, value) {
+        if (!key) return;
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+        } catch (e) { /* site storage may be disabled */ }
+    }
+
+    #remove(key) {
+        if (!key) return;
+        try {
+            localStorage.removeItem(key);
+        } catch (e) { /* site storage may be disabled */ }
     }
 
     savePosition(x, y) {
-        localStorage.setItem(this.storageKey, JSON.stringify({ x, y }));
+        if (Number.isFinite(x) && Number.isFinite(y)) this.#write(this.#positionKey, { x, y });
     }
 
     getSavedPosition() {
-        const saved = localStorage.getItem(this.storageKey);
-        if (!saved) return null;
-        try {
-            return JSON.parse(saved);
-        } catch (e) {
-            localStorage.removeItem(this.storageKey);
-            return null;
-        }
+        const saved = this.#read(this.#positionKey);
+        if (!Number.isFinite(saved?.x) || !Number.isFinite(saved?.y)) return null;
+        return { x: saved.x, y: saved.y };
     }
 
     saveCollapsedState(isCollapsed) {
-        localStorage.setItem(this.collapsedKey, JSON.stringify(isCollapsed));
+        if (typeof isCollapsed === "boolean") this.#write(this.#collapsedKey, isCollapsed);
     }
 
     getCollapsedState() {
-        const saved = localStorage.getItem(this.collapsedKey);
-        if (!saved) return false;
-        try {
-            return JSON.parse(saved);
-        } catch (e) {
-            localStorage.removeItem(this.collapsedKey);
-            return false;
-        }
+        return this.#read(this.#collapsedKey) === true;
     }
 
     saveSize(width, height) {
-        localStorage.setItem(this.sizeKey, JSON.stringify({ width, height }));
-    }
-
-    getSavedSize() {
-        const saved = localStorage.getItem(this.sizeKey);
-        if (!saved) return null;
-        try {
-            return JSON.parse(saved);
-        } catch (e) {
-            this.clearSavedSize();
-            return null;
+        if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+            this.#write(this.#sizeKey, { width, height });
         }
     }
 
+    getSavedSize() {
+        const saved = this.#read(this.#sizeKey);
+        if (!Number.isFinite(saved?.width) || !Number.isFinite(saved?.height) ||
+            saved.width <= 0 || saved.height <= 0) return null;
+        return { width: saved.width, height: saved.height };
+    }
+
     clearSavedSize() {
-        localStorage.removeItem(this.sizeKey);
+        this.#remove(this.#sizeKey);
+    }
+
+    clearSavedLayout() {
+        this.#remove(this.#positionKey);
+        this.#remove(this.#collapsedKey);
+        this.clearSavedSize();
     }
 
     applySize(element, width, height) {
@@ -161,17 +182,8 @@ window.TOC.ThemeManager = class ThemeManager {
     }
 
     async loadSettings() {
-        return new Promise((resolve) => {
-            const api = (typeof chrome !== 'undefined' && chrome.storage) ? chrome : (typeof browser !== 'undefined' && browser.storage) ? browser : null;
-            if (api && api.storage && api.storage.local) {
-                api.storage.local.get(DEFAULT_SETTINGS, (items) => {
-                    this.settings = { ...this.settings, ...items };
-                    resolve(this.settings);
-                });
-            } else {
-                resolve(this.settings);
-            }
-        });
+        this.settings = { ...this.settings, ...await window.TOC.safeStorage.get() };
+        return this.settings;
     }
 
     applyTheme(element, platformKey) {
@@ -218,40 +230,15 @@ window.TOC.ThemeManager = class ThemeManager {
     }
 
     onSettingsChanged(callback) {
-        // chrome.storage.local also holds the persistent TOC cache (toc_chat_*).
-        // Without this filter every debounced cache save fired the callback, which
-        // tore down and rebuilt the TOC ~once per second while scrolling ChatGPT.
-        const settingKeys = (typeof SETTINGS_KEYS !== 'undefined' && SETTINGS_KEYS)
-            ? SETTINGS_KEYS
-            : Object.keys(DEFAULT_SETTINGS);
-
-        const handler = (changes, area) => {
-            if (area !== "local") return;
-
-            let settingsTouched = false;
-            for (let key in changes) {
-                if (settingKeys.indexOf(key) === -1) continue;
-                if (changes[key].newValue !== undefined) {
-                    this.settings[key] = changes[key].newValue;
-                    settingsTouched = true;
-                }
-            }
-
-            if (settingsTouched && callback) callback(this.settings);
-        };
-
-        const api = (typeof chrome !== 'undefined' && chrome.storage) ? chrome : (typeof browser !== 'undefined' && browser.storage) ? browser : null;
-        if (api && api.storage) {
-            api.storage.onChanged.addListener(handler);
-        }
+        window.TOC.safeStorage.onChanged(updates => {
+            Object.assign(this.settings, updates);
+            if (callback) callback(this.settings);
+        });
     }
 
     saveSetting(key, value) {
         this.settings[key] = value;
-        const api = (typeof chrome !== 'undefined' && chrome.storage) ? chrome : (typeof browser !== 'undefined' && browser.storage) ? browser : null;
-        if (api && api.storage && api.storage.local) {
-            api.storage.local.set({ [key]: value });
-        }
+        window.TOC.safeStorage.set({ [key]: value });
     }
 };
 
@@ -881,13 +868,6 @@ window.TOC.UI = class UI {
         this.setupEventListeners();
     }
 
-    /**
-     * Async startup sequence (race-safe):
-     * 1. setupMonitor() -> Virtual.init() hydrates cache before C1/C6.
-     * 2. Await its promise so cached render lands before background scans.
-     * 3. The Virtual.init update callback performs the first render.
-     * 4. A short safety fallback covers cache-miss + slow DOM mount.
-     */
     async start() {
         if (this._started) return;
         this._started = true;
@@ -899,8 +879,7 @@ window.TOC.UI = class UI {
         } catch (e) {
             console.debug('[TOC UI] start failed', e);
         }
-        // Safety fallback (perceived-instant primary comes from cache callback):
-        // if the store populated but no TOC exists (slow SPA mount), render once.
+        // If the store populated but no TOC exists after a slow SPA mount, render once.
         // Uses the platform's pageLoad delay so non-ChatGPT timing matches legacy.
         setTimeout(() => {
             try {
@@ -1025,15 +1004,11 @@ window.TOC.UI = class UI {
     }
 
     resetLayout() {
+        this.positionManager.clearSavedLayout();
         const tocContainer = document.getElementById(window.TOC.CONSTANTS.IDS.TOC_CONTAINER);
         if (!tocContainer) return;
 
-        // 1. Clear saved values in PositionManager
-        localStorage.removeItem(this.positionManager.storageKey);
-        localStorage.removeItem(this.positionManager.sizeKey);
-        localStorage.removeItem(this.positionManager.collapsedKey);
-
-        // 2. Clear size and position in CSS / inline styles
+        // Clear size and position in CSS / inline styles.
         this.positionManager.clearSize(tocContainer);
         tocContainer.classList.remove(window.TOC.CONSTANTS.CLASSES.COLLAPSED);
         tocContainer.classList.remove("compact-mode"); // legacy class — retired in v2.0.0, harmless
@@ -1042,18 +1017,15 @@ window.TOC.UI = class UI {
         this.themeManager.settings.preferredDockSide = "right";
         this.themeManager.settings.dockedSide = "";
         this.themeManager.settings.showAnswers = false;
-        const api = (typeof chrome !== 'undefined' && chrome.storage) ? chrome : (typeof browser !== 'undefined' && browser.storage) ? browser : null;
-        if (api && api.storage && api.storage.local) {
-            api.storage.local.set({ stickyEnabled: false, preferredDockSide: "right", dockedSide: "", showAnswers: false });
-        }
+        window.TOC.safeStorage.set({ stickyEnabled: false, preferredDockSide: "right", dockedSide: "", showAnswers: false });
 
-        // 3. Re-calculate defaults
+        // Re-calculate defaults.
         const width = 300;
         const height = 400;
         const x = window.innerWidth - width - 40;
         const y = 60;
 
-        // 4. Temporarily disable transitions, apply position, and then restore
+        // Temporarily disable transitions while applying the default position.
         tocContainer.style.setProperty("transition", "none", "important");
         this.positionManager.applyPosition(tocContainer, x, y);
 

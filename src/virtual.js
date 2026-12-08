@@ -25,7 +25,7 @@ window.TOC.Virtual = (function () {
     // -------------------------------------------------------------------------
     // SPA navigation generation (race safety) — one monotonic counter.
     // Every async flow captures { convId, navGen } at start and validates
-    // via isCurrentSession() before applying cache/C3/C6/C7/save/render.
+    // via isCurrentSession() before applying C3/C6/C7 results or rendering.
     // -------------------------------------------------------------------------
     let currentNavGen = 0;
 
@@ -45,10 +45,6 @@ window.TOC.Virtual = (function () {
         } catch (e) {
             return false;
         }
-    }
-
-    function getStoreManager() {
-        return StoreManager;
     }
 
     // -------------------------------------------------------------------------
@@ -171,14 +167,6 @@ window.TOC.Virtual = (function () {
                 if (uuidChanged || textUpgraded) {
                     lastUuidSet = newSet;
                     lastTextMap = captureTextMap(store);
-                    // Persist provisional C6 changes (ChatGPT-only; StorageManager
-                    // preserves full snapshots and skips non-cacheable platforms)
-                    try {
-                        if (siteKey === 'chatgpt' && StoreManager && typeof StoreManager.debouncedSave === 'function') {
-                            const convId = (session && session.convId) || (Identity && Identity.getCurrentId()) || location.href;
-                            if (convId) StoreManager.debouncedSave(convId, store, session, false);
-                        }
-                    } catch (e) { /* never break TOC */ }
                     if (onUpdateCallback) onUpdateCallback();
                 }
             } catch (e) { /* ignore */ }
@@ -742,8 +730,7 @@ window.TOC.Virtual = (function () {
             if (stale.length === 0) return 0;
             const staleIds = new Set(stale.map((m) => m.id));
             const kept = all.filter((m) => !staleIds.has(m.id));
-            const wasFull = !!store.isFullyScanned;
-            store.replaceAll(kept, wasFull);
+            store.replaceAll(kept);
             console.log(`[TOC C7] Pruned ${stale.length} stale placeholders`);
             return stale.length;
         } catch (e) {
@@ -770,7 +757,6 @@ window.TOC.Virtual = (function () {
             }
             const myGen = ++scanGen;
             const scanSession = session || null;
-            const scanConvId = (scanSession && scanSession.convId) || (Identity && Identity.getCurrentId()) || location.href;
             isScanning = true;
             isPaused = false;
             scanAbort = false;
@@ -868,16 +854,11 @@ window.TOC.Virtual = (function () {
                 isScanning = false;
                 isPaused = false;
                 scanAbort = false;
-                // Full C7 completion: prune stale placeholders, rebuild authoritatively,
-                // mark fully scanned + persist (StorageManager skips when disabled).
+                // Full C7 completion: prune stale placeholders from the in-memory index.
                 // Stale real-uuid deletions are corrected by the next full C3 refresh.
                 try {
                     if (scanGen === myGen && !scanAbort && (!scanSession || isCurrentSession(scanSession))) {
                         pruneStalePlaceholders(store);
-                        store.isFullyScanned = true;
-                        if (StoreManager && typeof StoreManager.save === 'function' && scanConvId) {
-                            await StoreManager.save(scanConvId, store, true, scanSession);
-                        }
                     }
                 } catch (e) { /* never break TOC */ }
                 if (scanGen === myGen && (!scanSession || isCurrentSession(scanSession))) {
@@ -1118,15 +1099,11 @@ window.TOC.Virtual = (function () {
                 store.sort();
 
                 // Full C7 completion: prune stale placeholders, rebuild authoritatively
-                // via replaceAll (drops placeholders for deleted turns), then persist.
+                // via replaceAll (drops placeholders for deleted turns).
                 // Stale real-uuid deletions are corrected by the next full C3 refresh.
                 try {
                     if (scanGen === myGen && !scanAbort && (!scanSession || isCurrentSession(scanSession))) {
                         pruneStalePlaceholders(store);
-                        store.isFullyScanned = true;
-                        if (StoreManager && typeof StoreManager.save === 'function' && scanConvId) {
-                            await StoreManager.save(scanConvId, store, true, scanSession);
-                        }
                     }
                 } catch (e) { /* never break TOC */ }
 
@@ -1983,8 +1960,7 @@ window.TOC.Virtual = (function () {
                 // ChatGPT: use prompt bars for user, 2-step for assistant.
                 // barIdx derivation: stored promptBarIndex first, then turnNumber
                 // parity ((n-1)/2 for odd user turns), then sequence position.
-                // This keeps bar navigation working for records scanned before
-                // promptBarIndex was persisted (null) or hydrated from old caches.
+                // This keeps bar navigation working when promptBarIndex is absent.
                 let barIdx = (msg.promptBarIndex !== null && msg.promptBarIndex !== undefined) ? msg.promptBarIndex : null;
                 if ((barIdx === null || barIdx === undefined) && msg.role === 'user') {
                     if (msg.turnNumber !== null && msg.turnNumber !== undefined && msg.turnNumber % 2 === 1) {
@@ -2122,12 +2098,10 @@ window.TOC.Virtual = (function () {
             return `${origin}${path}`;
         };
 
-        // Session-only token cache (never persisted; never written to TOC cache).
+        // Session-only token cache.
         let cachedToken = null;
         let cachedTokenAt = 0;
         const TOKEN_TTL_MS = 10 * 60 * 1000;
-
-        const safeAdapter = () => (window.TOC && window.TOC.safeStorage) || null;
 
         // C3 is ChatGPT-only: active site must be a supported conversation URL.
         const isChatGPTConversationPage = () => {
@@ -2807,14 +2781,7 @@ window.TOC.Virtual = (function () {
                 store.apiTotal = (typeof messages.apiTotal === 'number' && messages.apiTotal > 0)
                     ? messages.apiTotal
                     : messages.length;
-                store.isFullyScanned = true;
                 console.log(`[TOC C3] Merged ${eligible.length} messages, store now ${store.size()}`);
-                // Persist full C3 completion (StorageManager skips when disabled/non-ChatGPT)
-                try {
-                    if (StoreManager && typeof StoreManager.save === 'function') {
-                        await StoreManager.save(requestConvId, store, true, requestSession);
-                    }
-                } catch (e) { /* never break TOC */ }
                 return eligible.length;
             } catch (e) {
                 console.warn('[TOC C3] Merge failed, keeping C1/C6 data', e);
@@ -2825,9 +2792,8 @@ window.TOC.Virtual = (function () {
         return { isEnabled, fetchConversation, fetchAndMerge, extractToken, isChatGPTConversationPage, clearCachedToken };
     })();
 
-    // Invalidate stale async work on SPA navigation: bump generation, cancel
-    // pending saves, abort in-flight C7. Store reset itself is handled by
-    // StoreManager; C6 observer stop is handled by its own listener + destroy().
+    // Invalidate stale async work on SPA navigation and abort in-flight C7.
+    // StoreManager resets the index, and C6 manages its own observer.
     //
     // v2.0.0 CRITICAL FIX: this listener MUST be gated on an actual
     // conversation-id change. It previously fired on EVERY href change —
@@ -2847,11 +2813,6 @@ window.TOC.Virtual = (function () {
             // Cancel any in-flight navigation: a 12 s jump must never keep scrolling
             // (or flash a highlight) in the PREVIOUS conversation's thread.
             activeJumpToken++;
-            try {
-                if (StoreManager && typeof StoreManager.cancelPendingSave === 'function') {
-                    StoreManager.cancelPendingSave();
-                }
-            } catch (e) { /* ignore */ }
             try { C7.abort(); } catch (e) { /* ignore */ }
         });
     } catch (e) { /* ignore */ }
@@ -2867,19 +2828,13 @@ window.TOC.Virtual = (function () {
         findScrollContainer,
         isVirtualized,
         waitForElement,
-        // Unified init for a site — async, hydrates cache before C1/C6.
-        // Returns a Promise so UI.start() can await perceived-instant render.
+        // Start DOM indexing and schedule the ChatGPT API merge.
         async init(siteKey, onUpdate) {
             const session = {
                 convId: (Identity && Identity.getCurrentId()) || location.href,
                 navGen: ++currentNavGen,
             };
             console.log(`[TOC Virtual] Init for ${siteKey} (gen ${session.navGen}, conv ${session.convId})`);
-            try {
-                if (StoreManager && typeof StoreManager.setSessionValidator === 'function') {
-                    StoreManager.setSessionValidator((s) => isCurrentSession(s));
-                }
-            } catch (e) { /* ignore */ }
             const guardedUpdate = () => {
                 if (!isCurrentSession(session)) return;
                 try {
@@ -2887,30 +2842,11 @@ window.TOC.Virtual = (function () {
                 } catch (e) { /* ignore */ }
             };
 
-            // 1. Hydrate persistent cache BEFORE starting scanners (ChatGPT only).
-            // On a hit, render hydrated store first; C1/C6 then run in background.
-            try {
-                if (siteKey === 'chatgpt' && session.convId) {
-                    const cached = await StoreManager.load(session.convId, session);
-                    if (!isCurrentSession(session)) return;
-                    if (cached && Array.isArray(cached.messages) && cached.messages.length > 0) {
-                        const store = StoreManager.getStore();
-                        if (store && (store.conversationId === session.convId)) {
-                            const restored = store.hydrate(cached);
-                            console.log(`[TOC Virtual] Hydrated ${restored} cached messages (full=${!!cached.isFullyScanned})`);
-                            if (restored > 0) guardedUpdate();
-                        }
-                    }
-                }
-            } catch (e) { /* cache miss is normal */ }
-
             if (!isCurrentSession(session)) return;
 
-            // 3. C6 always-on (provisional saves wired inside C6)
             C6.start(siteKey, guardedUpdate, session);
 
-            // 4. C3 backend API in background — ChatGPT only (auto for /share/,
-            // opt-in for /c/). Other platforms keep DOM-only behavior.
+            // C3 covers ChatGPT conversations and shared chats.
             if (siteKey === 'chatgpt') {
                 setTimeout(async () => {
                     try {
@@ -2920,20 +2856,10 @@ window.TOC.Virtual = (function () {
                     } catch (e) { /* ignore */ }
                 }, 1000);
             }
-
-            // (v1.9.3) The storage-change hook for the old `experimentalAPI`
-            // toggle was removed with the setting itself. chrome.storage.local
-            // is shared with the persistent cache, so fewer listeners here also
-            // means fewer chances of reacting to cache writes.
         },
         destroy() {
-            // Invalidate current generation + cancel pending C6/C7/saves
+            // Invalidate current generation + cancel pending C6/C7
             currentNavGen++;
-            try {
-                if (StoreManager && typeof StoreManager.cancelPendingSave === 'function') {
-                    StoreManager.cancelPendingSave();
-                }
-            } catch (e) { /* ignore */ }
             C6.stop();
             C7.abort();
         },

@@ -114,13 +114,6 @@ window.TOC.TEST.Harness = class TestHarness {
     }
 
     /**
-     * Save results to localStorage.
-     */
-    save() {
-        window.TOC.TEST.Reporter.saveReport(this.results);
-    }
-
-    /**
      * Clear all stored results.
      */
     clear() {
@@ -139,4 +132,3 @@ console.log('   window.__TOC_TEST__.runAll()              // Test all strategies
 console.log('   window.__TOC_TEST__.runAll({ fullScan: true }) // Full scroll sweep');
 console.log('   window.__TOC_TEST__.report()              // Show comparison table');
 console.log('   window.__TOC_TEST__.reportMarkdown()      // Copy markdown report');
-console.log('   window.__TOC_TEST__.save()                // Save to localStorage');

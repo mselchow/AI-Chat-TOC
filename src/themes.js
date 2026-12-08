@@ -58,13 +58,10 @@ const DEFAULT_SETTINGS = {
     // from this object.
     stickyEnabled: false,       // v2.0.0: master toggle for Sticky/Docked Mode (OFF by default)
     preferredDockSide: "right", // v2.0.0: remembered dock side ("right" | "left")
-    dockedSide: "",             // v2.0.0: "" = floating, "right" | "left" = currently pinned
-    cacheEnabled: true // v1.9.0: persistent TOC cache (ChatGPT /c/<id> + /share/<id>)
+    dockedSide: "",             // "" = floating, "right" | "left" = currently pinned
 };
 
-// Only these keys may be treated as user settings. chrome.storage.local is shared
-// with the persistent TOC cache (toc_chat_*, toc_chat_index, ...), so an unfiltered
-// onChanged listener rebuilds the TOC on every cache write.
+// Only these keys may be treated as user settings.
 const SETTINGS_KEYS = Object.keys(DEFAULT_SETTINGS);
 
 function normalizeThemeHex(val) {

@@ -303,8 +303,7 @@ const SITES = {
         },
 
         setupMonitor: function (onUpdate) {
-            // v1.9.0: Use Virtual (C1+C6+C3) for ChatGPT, fallback to legacy
-            // Returns Virtual.init promise so UI.start() can await cache hydration.
+            // Use DOM and API indexing for ChatGPT.
             if (window.TOC && window.TOC.Virtual) {
                 return window.TOC.Virtual.init('chatgpt', onUpdate);
             } else {
@@ -773,10 +772,7 @@ if (!firefoxBuild) Object.assign(SITES, {
     if (activeAdapter) {
         const ui = new window.TOC.UI(activeAdapter);
 
-        // Async startup: UI.start() awaits Virtual.init() (cache hydrate before C1/C6).
-        // The Virtual.init update callback performs the first render.
-        // Fallbacks below stay gated on init completion so they can never flash
-        // provisional stubs over hydrated cached titles.
+        // The monitor callback renders as soon as the in-memory index has messages.
         let initDone = false;
         try {
             const started = ui.start();
@@ -790,7 +786,6 @@ if (!firefoxBuild) Object.assign(SITES, {
             console.debug('[TOC Router] UI start error', e);
         }
 
-        // Fix: Ensure C1 runs before first TOC creation + safety net
         // Also handle chat switching (SPA) — re-init Virtual on URL change
         if (window.TOC && window.TOC.Virtual && window.TOC.StoreManager) {
             const getSession = () => {
@@ -801,7 +796,7 @@ if (!firefoxBuild) Object.assign(SITES, {
             };
             let ensureAttempts = 0;
             const ensureStorePopulated = () => {
-                // Never bypass hydration: wait for Virtual.init() to finish first.
+                // Wait for the initial monitor setup.
                 if (!initDone) {
                     if (ensureAttempts++ < 10) setTimeout(ensureStorePopulated, 800);
                     return;
@@ -834,8 +829,7 @@ if (!firefoxBuild) Object.assign(SITES, {
             }, 15000);
 
             // Chat switching: re-init Virtual on URL change
-            // destroy() invalidates the nav generation + cancels pending C6/C7/saves;
-            // init() then hydrates the new chat's cache before C1/C6.
+            // Restart DOM and API indexing for the new chat.
             if (window.TOC.ConversationIdentity) {
                 // v1.9.4: gate on an ACTUAL conversation-id change. The
                 // callback previously fired on every href change — including
@@ -855,7 +849,7 @@ if (!firefoxBuild) Object.assign(SITES, {
                     lastRoutedConvId = newId;
                     console.log(`[TOC Router] URL changed to ${newUrl}, re-initializing`);
                     // Drop the previous chat's rows IMMEDIATELY. Re-init below
-                    // repopulates from cache/DOM (usually within a frame), but
+                    // repopulates from the DOM and API, but
                     // without this the panel keeps showing chat A's items while
                     // chat B mounts — and keeps them forever if chat B is empty.
                     try {
@@ -882,7 +876,7 @@ if (!firefoxBuild) Object.assign(SITES, {
                             reinitDone = true;
                         }
                         // Also ensure the store fills for the new chat (slow SPA mount
-                        // fallback, gated on re-init so cached titles render first).
+                        // fallback, gated on monitor restart).
                         // C6 is the synchronous source; C3 arrives in the background.
                         setTimeout(() => {
                             if (!reinitDone) return;

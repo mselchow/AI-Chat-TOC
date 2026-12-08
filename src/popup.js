@@ -4,13 +4,6 @@
 document.addEventListener('DOMContentLoaded', async () => {
     const firefoxBuild = globalThis.chrome?.runtime?.getManifest?.().manifest_version === 2;
 
-    // ── Storage helper (MV2 / MV3 compat) ────────────────────────
-    const storageAPI = (typeof chrome !== 'undefined' && chrome.storage)
-        ? chrome.storage.local
-        : (typeof browser !== 'undefined' && browser.storage)
-            ? browser.storage.local
-            : null;
-
     // ── Update version from manifest (Single Source of Truth) ──────
     const versionSpan = document.querySelector('.header-version');
     if (versionSpan) {
@@ -75,43 +68,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     // ── Load settings (cross-browser via shared safeStorage adapter) ──
     let settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
 
-    function safeAdapter() {
-        return (window.TOC && window.TOC.safeStorage) || null;
-    }
-
-    async function loadSettings() {
-        // Prefer the shared adapter (promise-style, Firefox browser.* compatible).
-        // Fall back to callback-style chrome.storage for older contexts.
-        try {
-            const adapter = safeAdapter();
-            if (adapter) {
-                const items = await adapter.get(DEFAULT_SETTINGS);
-                settings = { ...settings, ...(items || {}) };
-                return;
-            }
-        } catch (e) { /* fall through */ }
-        if (!storageAPI) return;
-        // Detect promise-style (Firefox browser.*) vs callback-style (Chrome)
-        try {
-            const maybePromise = storageAPI.get(DEFAULT_SETTINGS);
-            if (maybePromise && typeof maybePromise.then === 'function') {
-                const items = await maybePromise;
-                settings = { ...settings, ...(items || {}) };
-                return;
-            }
-        } catch (e) { /* try callback style */ }
-        return new Promise(resolve => {
-            try {
-                storageAPI.get(DEFAULT_SETTINGS, items => {
-                    settings = { ...settings, ...(items || {}) };
-                    resolve();
-                });
-            } catch (e) {
-                resolve();
-            }
-        });
-    }
-
     // ── Saved Toast Indicator ────────────────────────────────────
     const savedToast = document.getElementById('saved-toast');
     const headerRight = document.querySelector('.header-right');
@@ -130,28 +86,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         }, 1200);
     }
 
-    function saveKeys(updates) {
-        showSavedToast('Saved');
-        try {
-            const adapter = safeAdapter();
-            if (adapter) {
-                adapter.set(updates);
-                return;
-            }
-        } catch (e) { /* fall through */ }
-        try {
-            if (storageAPI) {
-                const r = storageAPI.set(updates);
-                if (r && typeof r.catch === 'function') r.catch(() => { });
-            }
-        } catch (e) { /* ignore */ }
+    async function saveKeys(updates, message = 'Saved') {
+        const saved = await window.TOC.safeStorage.set(updates);
+        showSavedToast(saved ? message : 'Save failed');
     }
 
     function saveKey(key, value) {
         saveKeys({ [key]: value });
     }
 
-    await loadSettings();
+    settings = { ...settings, ...await window.TOC.safeStorage.get() };
 
     // ── Sticky / Docked Mode (v2.0.0) ────────────────────────────
     // Master toggle (stickyEnabled, OFF by default) reveals Left/Right side
@@ -249,114 +193,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         showAnswersToggle.addEventListener('change', () => {
             settings.showAnswers = showAnswersToggle.checked;
             saveKey('showAnswers', settings.showAnswers);
-        });
-    }
-
-    // ── Cache toggle (v1.9.0) ───────────────────────────────────
-    // (The v1.9.0 "Conversation API" toggle was removed in v1.9.3 — the API
-    // became load-bearing for navigation and is now always on. The v1.9.0
-    // "Compact Navigation Mode" toggle was removed in v2.0.0 — feature
-    // retired; stale `compactMode` storage keys are ignored.)
-    const cacheEnabledToggle = document.getElementById('toggle-cache-enabled');
-
-    function refreshCacheEnabledUI() {
-        if (cacheEnabledToggle) {
-            cacheEnabledToggle.checked = settings.cacheEnabled !== false;
-        }
-    }
-
-    if (cacheEnabledToggle) {
-        cacheEnabledToggle.addEventListener('change', () => {
-            settings.cacheEnabled = cacheEnabledToggle.checked;
-            saveKey('cacheEnabled', settings.cacheEnabled);
-        });
-    }
-
-    // ── Clear TOC cache (v1.9.0, shared helper) ──────────────────
-    const clearCacheBtn = document.getElementById('clear-toc-cache');
-    const cacheStatus = document.getElementById('toc-cache-status');
-    const cacheBadge = document.getElementById('toc-cache-badge');
-
-    async function refreshCacheStats() {
-        try {
-            const adapter = (window.TOC && window.TOC.safeStorage) || null;
-            if (!adapter) return;
-            const all = await adapter.getAll();
-            const prefix = (window.TOC && window.TOC.CACHE_PREFIX) || 'toc_chat_';
-            const indexKey = (window.TOC && window.TOC.CACHE_INDEX_KEY) || 'toc_chat_index';
-            const chatEntries = Object.entries(all || {}).filter(([k]) => k.indexOf(prefix) === 0 && k !== indexKey);
-            const count = chatEntries.length;
-
-            let approxBytes = 0;
-            for (const [, val] of chatEntries) {
-                try {
-                    approxBytes += JSON.stringify(val).length;
-                } catch (e) { /* ignore */ }
-            }
-            const approxKb = Math.round(approxBytes / 1024);
-
-            if (cacheBadge) {
-                if (count > 0) {
-                    cacheBadge.textContent = `${count} chat${count === 1 ? '' : 's'}${approxKb > 0 ? ` • ${approxKb} KB` : ''}`;
-                    cacheBadge.classList.add('has-items');
-                } else {
-                    cacheBadge.textContent = 'Empty';
-                    cacheBadge.classList.remove('has-items');
-                }
-            }
-
-            if (cacheStatus) {
-                cacheStatus.textContent = count > 0
-                    ? `${count} cached chat outline${count === 1 ? '' : 's'} stored locally`
-                    : 'Stored chat outlines for instant load';
-            }
-
-            if (clearCacheBtn && !clearCacheBtn.classList.contains('cleared') && !clearCacheBtn.classList.contains('clearing')) {
-                clearCacheBtn.disabled = count === 0;
-            }
-        } catch (e) { /* ignore */ }
-    }
-
-    if (clearCacheBtn) {
-        clearCacheBtn.addEventListener('click', async () => {
-            clearCacheBtn.disabled = true;
-            clearCacheBtn.classList.add('clearing');
-            const btnText = clearCacheBtn.querySelector('.btn-text');
-            if (btnText) btnText.textContent = 'Clearing...';
-
-            try {
-                let removed = 0;
-                if (window.TOC && typeof window.TOC.clearTOCCache === 'function') {
-                    removed = await window.TOC.clearTOCCache();
-                }
-                clearCacheBtn.classList.remove('clearing');
-                clearCacheBtn.classList.add('cleared');
-                clearCacheBtn.innerHTML = `
-                    <svg class="cache-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                        <polyline points="20 6 9 17 4 12"></polyline>
-                    </svg>
-                    <span class="btn-text">Cleared!</span>
-                `;
-                if (cacheStatus) {
-                    cacheStatus.textContent = `Cleared ${removed} cached chat${removed === 1 ? '' : 's'}`;
-                }
-                showSavedToast('Cache cleared');
-            } catch (e) {
-                clearCacheBtn.classList.remove('clearing');
-                if (cacheStatus) cacheStatus.textContent = 'Failed to clear cache';
-            } finally {
-                setTimeout(async () => {
-                    clearCacheBtn.classList.remove('cleared');
-                    clearCacheBtn.innerHTML = `
-                        <svg class="cache-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <polyline points="3 6 5 6 21 6"></polyline>
-                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                        </svg>
-                        <span class="btn-text">Clear</span>
-                    `;
-                    await refreshCacheStats();
-                }, 1400);
-            }
         });
     }
 
@@ -618,27 +454,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             PLATFORMS.forEach(p => {
                 settings.themes[p.key] = activeThemeId;
             });
-            saveKey('themes', settings.themes);
-            showSavedToast('Applied');
+            saveKeys({ themes: settings.themes }, 'Applied');
             renderThemePicker();
         });
     }
 
     // ── Reset ────────────────────────────────────────────────────
-    document.getElementById('reset-defaults').addEventListener('click', () => {
+    document.getElementById('reset-defaults').addEventListener('click', async () => {
         customPickerOpen = false;
         settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
-        try {
-            const adapter = safeAdapter();
-            if (adapter) adapter.set(DEFAULT_SETTINGS);
-            else if (storageAPI) storageAPI.set(DEFAULT_SETTINGS);
-        } catch (e) { /* ignore */ }
-        showSavedToast('Defaults reset');
+        const saved = await window.TOC.safeStorage.set(DEFAULT_SETTINGS);
+        showSavedToast(saved ? 'Defaults reset' : 'Save failed');
         refreshModeUI();
         refreshShowAnswersUI();
         refreshDockUI();
-        refreshCacheEnabledUI();
-        refreshCacheStats();
         renderThemePicker();
 
         // Reset layouts in tabs served by this build.
@@ -661,7 +490,5 @@ document.addEventListener('DOMContentLoaded', async () => {
     refreshModeUI();
     refreshShowAnswersUI();
     refreshDockUI();
-    refreshCacheEnabledUI();
     renderThemePicker();
-    refreshCacheStats();
 });

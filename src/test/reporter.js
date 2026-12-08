@@ -108,21 +108,4 @@ window.TOC.TEST.Reporter = class Reporter {
 
         return md;
     }
-
-    /**
-     * Save report to localStorage for later retrieval.
-     * @param {object[]} results
-     */
-    static saveReport(results) {
-        const report = {
-            url: window.location.href,
-            timestamp: new Date().toISOString(),
-            results: results.map(r => ({
-                ...r,
-                score: window.TOC.TEST.Metrics.score(r)
-            }))
-        };
-        localStorage.setItem('toc-test-report', JSON.stringify(report, null, 2));
-        console.log('💾 Report saved to localStorage key "toc-test-report"');
-    }
 };
