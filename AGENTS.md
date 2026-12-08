@@ -48,11 +48,11 @@ ChatGPT Outline for Firefox/
 │   ├── ui.js                  # TOC DOM construction, drag & resize, animations, events
 │   ├── themes.js              # Theme manager, platform colors, settings persistence
 │   ├── virtual.js             # ChatGPT multi-strategy virtualization & precision navigator
-│   ├── store.js               # Persistent outline cache with LRU eviction
-│   ├── storage.js             # Cross-browser storage adapter (MV2 / MV3 compat)
+│   ├── store.js               # Active-conversation outline index in memory
+│   ├── storage.js             # Allowlisted UI preferences and legacy cache cleanup
 │   ├── popup.html             # Extension settings popup UI
 │   ├── popup.css              # Settings popup styling
-│   ├── popup.js               # Settings interactions & cache management
+│   ├── popup.js               # Settings interactions
 │   ├── style.css              # TOC sidebar, docked mode, animations & scrollbar styles
 │   └── test/                  # Test harness & metrics (stripped in production builds)
 ├── icons/                     # Extension branding icons
@@ -113,7 +113,7 @@ Whenever modifying code in `src/`, preserve these core rules:
 10. **API-First Outline Source (v1.9.2)**:
 
 - `C3` (ChatGPT conversation API) is **ALWAYS on (v1.9.3)** — it is load-bearing for navigation: the ratio jump and the pagination hold both read `apiIndex`/`apiTotal`. The old `experimentalAPI` opt-out setting was removed from the popup (stale stored `false` values are ignored, so pre-1.9.3 opt-outs are migrated automatically). Do not reintroduce a DOM-only mode. `/share/` is always enabled (no auth needed).
-- After a successful merge, `C3` stamps `apiIndex` (position in the API's linear branch) on every message and sets `store.apiTotal`. Those two values make the Navigator's ratio jump exact — never drop them from `add` / `update` / `serialize` / `hydrate` / `replaceAll` / `toSnapshot` or navigation silently degrades to the slower directional search.
+- After a successful merge, `C3` stamps `apiIndex` (position in the API's linear branch) on every message and sets `store.apiTotal`. Those two values make the Navigator's ratio jump exact. Keep them in the in-memory store through `add`, `update`, and `replaceAll`.
 - `mergeC3Data` matches by exact message UUID first (C6 keys new-UI records with the API's own UUIDs); index/prefix matching stays only for legacy bar stubs.
 - Fetch hardening (v2.0.0): two endpoint candidates, a `current_node → parent` completeness walk (a truncated mapping must never seed the outline), a body-covering deadline wrapper (`fetchWithTimeout` — 10 s session/accounts-check, 30 s `CONVERSATION_TIMEOUT_MS` for mapping + pagination pages), `API_FETCH_INIT` on backend-api calls only, a classified auth ladder (404-as-auth → token refresh once → workspace escalation once via `resolveAccountIds()`), and a **bounded** paginated fallback (`MAX_PAGES = 5`).
 

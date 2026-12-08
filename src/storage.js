@@ -1,177 +1,127 @@
 /**
- * AI Chat TOC - Storage Adapter (v1.9.0)
- * DOM-free shared module: safeStorage + TOC cache key helpers.
- * Loaded before store.js in content scripts and before popup.js in popup.html.
- * Must work in content-script, popup, and Firefox (browser.*) contexts.
+ * Shared storage boundary for UI preferences. Firefox uses the Promise API
+ * and Chromium uses callbacks. Legacy cache cleanup runs in the background.
  */
 window.TOC = window.TOC || {};
 
-// Cache key protocol (shared by content script + popup)
-window.TOC.CACHE_PREFIX = 'toc_chat_';
-window.TOC.CACHE_INDEX_KEY = 'toc_chat_index';
-window.TOC.CACHE_CLEARED_AT_KEY = 'toc_cache_last_cleared_at';
-window.TOC.CACHE_MAX_CHATS = 50;
-window.TOC.CACHE_SCHEMA_VERSION = 1;
-
 window.TOC.safeStorage = (function () {
-    function getStorageApi() {
-        try {
-            if (typeof browser !== 'undefined' && browser && browser.storage && browser.storage.local) {
-                return browser.storage.local;
-            }
-        } catch (e) { /* ignore */ }
-        try {
-            if (typeof chrome !== 'undefined' && chrome && chrome.storage && chrome.storage.local) {
-                return chrome.storage.local;
-            }
-        } catch (e) { /* ignore */ }
-        return null;
-    }
+    const promiseApi = globalThis.browser;
+    const extension = promiseApi?.storage?.local ? promiseApi : globalThis.chrome;
 
-    function getRuntime() {
-        try {
-            if (typeof browser !== 'undefined' && browser && browser.runtime) return browser.runtime;
-        } catch (e) { /* ignore */ }
-        try {
-            if (typeof chrome !== 'undefined' && chrome && chrome.runtime) return chrome.runtime;
-        } catch (e) { /* ignore */ }
-        return null;
-    }
-
-    function hasLastError() {
-        const rt = getRuntime();
-        try {
-            return !!(rt && rt.lastError && rt.lastError.message);
-        } catch (e) {
-            return false;
+    async function callLocal(method, arg) {
+        const local = extension?.storage?.local;
+        if (!local) throw new Error('Extension storage unavailable');
+        if (extension === promiseApi) {
+            return arg === undefined ? local[method]() : local[method](arg);
         }
+        return new Promise((resolve, reject) => {
+            local[method](arg, result => {
+                const error = extension.runtime?.lastError;
+                if (error) reject(new Error(error.message));
+                else resolve(result);
+            });
+        });
     }
 
-    // Note: promise-style is tried first; callback-style is the fallback.
-    // hasLastError() is only read through getRuntime().
-
-    async function get(keys) {
-        const api = getStorageApi();
-        if (!api) return {};
-        // Promise style (browser.*, MV3 chrome without callback)
-        try {
-            const maybePromise = api.get(keys);
-            if (maybePromise && typeof maybePromise.then === 'function') {
-                const items = await maybePromise;
-                if (hasLastError()) return {};
-                return items || {};
+    function sanitizeThemes(value) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+        const themes = {};
+        for (const platform of Object.keys(DEFAULT_THEMES)) {
+            const theme = value[platform];
+            if (typeof theme !== 'string') continue;
+            if (Object.hasOwn(THEMES, theme)) themes[platform] = theme;
+            else {
+                const hex = normalizeThemeHex(theme);
+                if (hex) themes[platform] = hex;
             }
-        } catch (e) { /* try callback style */ }
-        try {
-            const items = await new Promise((resolve) => {
-                try {
-                    api.get(keys, (result) => {
-                        if (hasLastError()) resolve({});
-                        else resolve(result || {});
-                    });
-                } catch (e) {
-                    resolve({});
+        }
+        return Object.keys(themes).length ? themes : undefined;
+    }
+
+    function sanitizeSettings(items) {
+        const settings = {};
+        if (!items || typeof items !== 'object') return settings;
+        for (const key of SETTINGS_KEYS) {
+            if (!Object.hasOwn(items, key)) continue;
+            const value = items[key];
+            switch (key) {
+                case 'themeMode':
+                    if (['light', 'dark', 'system'].includes(value)) settings[key] = value;
+                    break;
+                case 'showAnswers':
+                case 'stickyEnabled':
+                    if (typeof value === 'boolean') settings[key] = value;
+                    break;
+                case 'dockedSide':
+                    if (value === '') {
+                        settings[key] = value;
+                        break;
+                    }
+                    // Both dock preferences accept either edge.
+                case 'preferredDockSide':
+                    if (value === 'left' || value === 'right') settings[key] = value;
+                    break;
+                case 'themes': {
+                    const themes = sanitizeThemes(value);
+                    if (themes) settings[key] = themes;
+                    break;
                 }
-            });
-            return items || {};
+            }
+        }
+        return settings;
+    }
+
+    async function get() {
+        try {
+            return sanitizeSettings(await callLocal('get', SETTINGS_KEYS));
         } catch (e) {
             return {};
         }
     }
 
     async function set(items) {
-        const api = getStorageApi();
-        if (!api) return false;
+        const settings = sanitizeSettings(items);
+        if (!Object.keys(settings).length) return false;
         try {
-            const maybePromise = api.set(items);
-            if (maybePromise && typeof maybePromise.then === 'function') {
-                await maybePromise;
-                return !hasLastError();
-            }
-        } catch (e) { /* try callback style */ }
-        try {
-            const ok = await new Promise((resolve) => {
-                try {
-                    api.set(items, () => {
-                        resolve(!hasLastError());
-                    });
-                } catch (e) {
-                    resolve(false);
-                }
-            });
-            return !!ok;
+            await callLocal('set', settings);
+            return true;
         } catch (e) {
             return false;
         }
     }
 
-    async function remove(keys) {
-        const api = getStorageApi();
-        if (!api) return false;
-        try {
-            const maybePromise = api.remove(keys);
-            if (maybePromise && typeof maybePromise.then === 'function') {
-                await maybePromise;
-                return !hasLastError();
+    function onChanged(listener) {
+        extension?.storage?.onChanged?.addListener((changes, area) => {
+            if (area !== 'local') return;
+            const updates = {};
+            for (const key of SETTINGS_KEYS) {
+                if (Object.hasOwn(changes, key)) updates[key] = changes[key].newValue;
             }
-        } catch (e) { /* try callback style */ }
+            const settings = sanitizeSettings(updates);
+            if (Object.keys(settings).length) listener(settings);
+        });
+    }
+
+    async function removeLegacyConversationCache() {
         try {
-            const ok = await new Promise((resolve) => {
-                try {
-                    api.remove(keys, () => {
-                        resolve(!hasLastError());
-                    });
-                } catch (e) {
-                    resolve(false);
-                }
-            });
-            return !!ok;
+            const local = extension?.storage?.local;
+            // Use key enumeration on Firefox versions that support it. Older
+            // versions read the storage object here, in the background only.
+            const keys = extension === promiseApi && typeof local?.getKeys === 'function'
+                ? await callLocal('getKeys')
+                : Object.keys(await callLocal('get', null));
+            const legacyKeys = keys.filter(key =>
+                key === 'toc_chat_index' ||
+                key === 'toc_cache_last_cleared_at' ||
+                key === 'cacheEnabled' ||
+                /^toc_chat_[a-f0-9-]+$/.test(key) ||
+                /^toc_chat_https:\/\/chatgpt\.com(?=\/).*\/(?:c|share)\//.test(key)
+            );
+            if (legacyKeys.length) await callLocal('remove', legacyKeys);
         } catch (e) {
-            return false;
+            console.warn('[TOC] Legacy cache cleanup failed. It will retry on startup.');
         }
     }
 
-    async function getAll() {
-        const got = await get(null);
-        return got || {};
-    }
-
-    return { get, set, remove, getAll };
+    return { get, set, onChanged, removeLegacyConversationCache };
 })();
-
-/**
- * Shared clear-cache helper usable from content script AND popup.
- * Enumerates every toc_chat_* key, removes them, resets index,
- * writes last-cleared timestamp, and returns removed chat count.
- * Storage failure never throws — returns 0.
- */
-window.TOC.clearTOCCache = async function clearTOCCache() {
-    try {
-        const PREFIX = window.TOC.CACHE_PREFIX;
-        const INDEX_KEY = window.TOC.CACHE_INDEX_KEY;
-        const CLEARED_KEY = window.TOC.CACHE_CLEARED_AT_KEY;
-        const all = await window.TOC.safeStorage.getAll();
-        const chatKeys = Object.keys(all || {}).filter((k) => k.indexOf(PREFIX) === 0);
-        // Never delete the index key itself here (it does not start with toc_chat_ — it is toc_chat_index).
-        // Filter defensively in case prefix overlaps index naming.
-        const recordKeys = chatKeys.filter((k) => k !== INDEX_KEY);
-        if (recordKeys.length > 0) {
-            await window.TOC.safeStorage.remove(recordKeys);
-        }
-        await window.TOC.safeStorage.set({ [INDEX_KEY]: {} });
-        await window.TOC.safeStorage.set({ [CLEARED_KEY]: Date.now() });
-        // Cancel any pending content-script save is handled by StorageManager
-        // in the content context; popup context has no pending timer.
-        try {
-            const mgr = window.TOC.StorageManager || window.TOC.StoreManager;
-            if (mgr && typeof mgr.cancelPendingSave === 'function') {
-                mgr.cancelPendingSave();
-            }
-        } catch (e) { /* ignore */ }
-        return recordKeys.length;
-    } catch (e) {
-        return 0;
-    }
-};
-
-console.log('[TOC] storage.js loaded');

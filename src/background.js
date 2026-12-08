@@ -6,6 +6,12 @@
 // The fork's Firefox MV2 build only serves the canonical ChatGPT origin.
 const firefoxBuild = chrome.runtime.getManifest().manifest_version === 2;
 
+if (firefoxBuild) {
+    const cleanup = window.TOC.safeStorage.removeLegacyConversationCache;
+    chrome.runtime.onInstalled.addListener(cleanup);
+    chrome.runtime.onStartup.addListener(cleanup);
+}
+
 // Listen for commands from manifest.json
 chrome.commands.onCommand.addListener((command) => {
     if (command === "toggle-toc") {
