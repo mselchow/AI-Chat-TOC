@@ -1,7 +1,6 @@
 /**
  * AI Chat TOC - Virtual Module (v1.9.2)
  * C3 (conversation API) + C6 (DOM accumulator) + C7 (scroll scan) + Navigator
- * Optimized 2-file architecture: store.js + virtual.js
  *
  * C1 (prompt bars) was DELETED in v1.9.2 — ChatGPT's 2026-10 redesign removed its
  * own prompt-navigation UI, so the scanner could never match anything again.
@@ -20,6 +19,7 @@ window.TOC.Virtual = (function () {
     const SELECTORS = window.TOC.SELECTORS;
     const StoreManager = window.TOC.StoreManager;
     const Identity = window.TOC.ConversationIdentity;
+    const chatgptApi = window.TOC.chatgptApi;
     const safeCall = window.TOC.safeChromeCall || ((fn) => { try { return fn(); } catch (e) { return null; } });
 
     // -------------------------------------------------------------------------
@@ -1536,12 +1536,10 @@ window.TOC.Virtual = (function () {
             // If the router refuses, the ratio jump / pagination hold below
             // remain the safety net — that fallback is what luna-toc lacks.
             const nativeTarget = msg.turnId || msg.messageId;
-            const nativePath = (location.pathname || '').match(/\/c\/([a-f0-9-]+)/);
+            const nativeRoute = chatgptApi.conversationRef();
             const stillSameChat = () => {
-                try {
-                    const m2 = (location.pathname || '').match(/\/c\/([a-f0-9-]+)/);
-                    return !!(m2 && nativePath && m2[1] === nativePath[1]);
-                } catch (e) { return false; }
+                const current = chatgptApi.conversationRef();
+                return current?.kind === 'c' && current.id === nativeRoute?.id;
             };
             const nativeDispatch = () => {
                 const u = new URL(location.href);
@@ -1562,16 +1560,15 @@ window.TOC.Virtual = (function () {
                     }
                 } catch (e) { /* ignore */ }
             };
-            if (nativeTarget && nativePath && !location.pathname.includes('/share/')
-                && (location.host || '').includes('chatgpt.com')) {
+            if (chatgptApi.isId(nativeTarget) && nativeRoute?.kind === 'c') {
                 if (typeof onProgress === 'function') {
                     onProgress({ phase: 'native', text: 'Navigating to message...' });
                 }
                 try {
                     nativeDispatch();
-                    console.log(`[TOC Nav] Native permalink jump: ?message=${nativeTarget.slice(0, 8)}…`);
+                    console.log('[TOC Nav] Native permalink jump dispatched');
                 } catch (e) {
-                    console.warn('[TOC Nav] Native routing dispatch failed', e);
+                    console.warn('[TOC Nav] Native routing dispatch failed');
                 }
                 el = await nativeStability(msg, nativeDispatch);
                 if (el) {
@@ -2083,94 +2080,43 @@ window.TOC.Virtual = (function () {
     };
 
     // -------------------------------------------------------------------------
-    // C3: Backend API (Experimental, default OFF, auto for /share/)
+    // C3: ChatGPT API outline source
     // -------------------------------------------------------------------------
     const C3 = (function () {
-        // Firefox content scripts do not resolve root-relative fetch URLs
-        // against the host page. Always build an absolute same-origin URL.
-        const apiUrl = (path) => {
-            let origin = 'https://chatgpt.com';
-            try {
-                if (typeof location !== 'undefined' && location.origin && location.origin !== 'null') {
-                    origin = location.origin;
-                }
-            } catch (e) { /* use ChatGPT fallback */ }
-            return `${origin}${path}`;
-        };
-
         // Session-only token cache.
         let cachedToken = null;
         let cachedTokenAt = 0;
         const TOKEN_TTL_MS = 10 * 60 * 1000;
 
         // C3 is ChatGPT-only: active site must be a supported conversation URL.
-        const isChatGPTConversationPage = () => {
-            try {
-                if (!location.host.includes('chatgpt.com')) return false;
-                return location.href.includes('/c/') || location.href.includes('/share/');
-            } catch (e) {
-                return false;
-            }
-        };
-
-        // v1.9.3: the API is ALWAYS on. Since the 2026-11 pagination fix, C3's
-        // apiIndex/apiTotal are load-bearing for navigation — the ratio jump
-        // and the pagination hold both read them — so a DOM-only outline would
-        // break distant-target jumps in large chats. The v1.9.0
-        // "Conversation API" toggle was removed from the popup; any stale
-        // stored `experimentalAPI: false` is deliberately IGNORED so pre-1.9.3
-        // opt-outs are migrated automatically instead of being stranded with a
-        // degraded TOC and no way to re-enable it.
-        const isEnabled = async () => {
-            if (Identity.isShared()) {
-                console.log('[TOC C3] Auto-enabled for /share/');
-            }
-            return true;
-        };
+        const isChatGPTConversationPage = () => chatgptApi.conversationRef() !== null;
 
         const extractToken = () => {
             // Primary: regex on script tags
             const scripts = document.querySelectorAll('script');
             for (const s of scripts) {
                 const m = s.textContent.match(/"accessToken":"([^"]+)"/);
-                if (m) return m[1];
+                if (m && chatgptApi.isBearerToken(m[1])) return m[1];
             }
             return null;
         };
 
         const fetchSessionToken = async () => {
             try {
-                // Session endpoint (not backend-api): credentials only, no
-                // API_FETCH_INIT — but still inside the body-covering deadline.
-                const res = await fetchWithTimeout(apiUrl('/api/auth/session'), { credentials: 'include' }, FETCH_TIMEOUT_MS);
+                const res = await chatgptApi.session();
                 if (res && res.ok) {
                     const data = await res.json();
-                    if (data && typeof data.accessToken === 'string' && data.accessToken) {
+                    if (chatgptApi.isBearerToken(data?.accessToken)) {
                         return data.accessToken;
                     }
                     console.debug('[TOC C3] Session response had no usable accessToken');
                     return null;
                 }
-            } catch (e) { console.debug('[TOC C3] Session fetch failed', e); }
+            } catch (e) { console.debug('[TOC C3] Session fetch failed'); }
             return null;
         };
 
-        // ---------------------------------------------------------------------
-        // v1.9.2 hardening (ports from GPT-Conversation-Toolkit's conversation-api)
-        // v1.9.4 hardening (ports from chatgpt-chat-exporter): the deadline
-        // covers BODY consumption too, backend-api requests cannot redirect to
-        // HTML pages, and classified auth failures (incl. 404-as-auth) refresh
-        // / escalate instead of silently degrading to pagination.
-        // ---------------------------------------------------------------------
-        const FETCH_TIMEOUT_MS = 10000;        // session token + accounts/check
-        const CONVERSATION_TIMEOUT_MS = 30000; // conversation mapping + pagination pages (mega-chats are big)
-        const MAX_PAGES = 5;                   // bounded pagination for mega-chats
-
-        // backend-api requests ONLY (never /api/auth/session): a redirect chain
-        // to a login/HTML page must fail loudly instead of being parsed as
-        // JSON, the referrer stays private, and cached error bodies are never
-        // served.
-        const API_FETCH_INIT = { redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store' };
+        const MAX_PAGES = 5; // bounded pagination for mega-chats
 
         // 404-as-auth (live 2026-11-30): a conversation the account cannot
         // access returns 404 { detail: { code: "conversation_inaccessible" } }
@@ -2201,80 +2147,6 @@ window.TOC.Virtual = (function () {
             if (typeof code === 'string' && AUTH_ERROR_CODES.has(code)) return true;
             const message = (typeof detail.message === 'string' && detail.message) || '';
             return AUTH_FAIL_MESSAGE_RE.test(message);
-        };
-
-        /** Best-effort error code of a failed response body, for logs. */
-        const authCodeOf = (json) => {
-            try {
-                const d = (json && json.detail) || json || {};
-                return (d && (d.code || d.error_code)) || '';
-            } catch (e) { return ''; }
-        };
-
-        /**
-         * fetch with a deadline that covers BODY CONSUMPTION, not just the
-         * headers: the old version cleared its timer the moment `fetch`
-         * resolved, so a stalled res.json() hung outside the budget forever.
-         * Returns a wrapper { ok, status, timedOut, json() } — the same caller
-         * interface as before (ok / status / json()), with the body parsed
-         * exactly once and cached (so error bodies stay readable for auth
-         * classification after the ok/status checks).
-         */
-        const fetchWithTimeout = async (url, options, timeoutMs) => {
-            const budget = timeoutMs || FETCH_TIMEOUT_MS;
-            const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
-            let timer = null;
-            if (ctl) {
-                timer = setTimeout(() => { try { ctl.abort(); } catch (e) { /* ignore */ } }, budget);
-            }
-            const timeoutResult = (err) => ({
-                ok: false,
-                status: 0,
-                timedOut: true,
-                json: async () => { throw (err || new Error(`[TOC C3] Deadline exceeded for ${url}`)); },
-            });
-            try {
-                const opts = { ...(options || {}) };
-                if (ctl) opts.signal = ctl.signal;
-                const res = await fetch(url, opts);
-                if (timer) clearTimeout(timer);
-                // Race body consumption against a second window of the same budget.
-                let bodyTimer = null;
-                let bodyTimedOut = false;
-                try {
-                    const json = await Promise.race([
-                        res.json(),
-                        new Promise((_, reject) => {
-                            bodyTimer = setTimeout(() => {
-                                bodyTimedOut = true;
-                                reject(new Error('body deadline'));
-                            }, budget);
-                        }),
-                    ]);
-                    return { ok: res.ok, status: res.status, timedOut: false, json: async () => json };
-                } catch (e) {
-                    // Distinguish stalled body timeouts from non-JSON error responses
-                    // so HTTP status (e.g. 403/502) stays accurate for callers/logs.
-                    try { if (res.body && typeof res.body.cancel === 'function') res.body.cancel(); } catch (e2) { /* ignore */ }
-                    if (bodyTimedOut) {
-                        console.warn(`[TOC C3] Body read timed out for ${url}`);
-                        return timeoutResult(e);
-                    }
-                    return {
-                        ok: false,
-                        status: res.status,
-                        timedOut: false,
-                        json: async () => { throw e; },
-                    };
-                } finally {
-                    if (bodyTimer) clearTimeout(bodyTimer);
-                }
-            } catch (e) {
-                // Network error or fetch-phase abort — same shape, no throw.
-                return timeoutResult(e);
-            } finally {
-                if (timer) clearTimeout(timer);
-            }
         };
 
         /**
@@ -2314,12 +2186,7 @@ window.TOC.Virtual = (function () {
             let cursor = '';
             let refreshed = false;
             for (let page = 0; page < MAX_PAGES; page++) {
-                const qs = `?num_turns=100&include_has_versions=true${cursor ? `&before=${encodeURIComponent(cursor)}` : ''}`;
-                const doFetch = async () => fetchWithTimeout(apiUrl(`/backend-api/conversations/${convId}/messages${qs}`), {
-                    ...API_FETCH_INIT,
-                    credentials: 'include',
-                    headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
-                }, CONVERSATION_TIMEOUT_MS);
+                const doFetch = () => chatgptApi.messages(convId, token, cursor);
                 let res;
                 let json = null;
                 try {
@@ -2331,7 +2198,7 @@ window.TOC.Virtual = (function () {
                 // previously abandoned the whole fallback).
                 if (res && !res.ok && isAuthFailure(res.status, json) && !refreshed) {
                     refreshed = true;
-                    console.log(`[TOC C3] Pagination auth failure ${res.status} (${authCodeOf(json) || 'no code'}), refreshing token once`);
+                    console.log(`[TOC C3] Pagination auth failure ${res.status}, refreshing token once`);
                     clearCachedToken();
                     const fresh = await fetchSessionToken();
                     if (fresh) {
@@ -2417,11 +2284,7 @@ window.TOC.Virtual = (function () {
             if (accountIdsCache) return accountIdsCache;
             accountIdsCache = [];
             try {
-                const res = await fetchWithTimeout(
-                    apiUrl('/backend-api/accounts/check/v4-2023-04-27'),
-                    { ...API_FETCH_INIT, credentials: 'include', headers: { Accept: 'application/json' } },
-                    FETCH_TIMEOUT_MS,
-                );
+                const res = await chatgptApi.accounts();
                 const json = await res.json();
                 const accounts = json && json.accounts;
                 if (accounts && typeof accounts === 'object') {
@@ -2433,7 +2296,7 @@ window.TOC.Virtual = (function () {
                         .filter((v) => typeof v === 'string' && v);
                     accountIdsCache = ids.slice(0, 5);
                 }
-            } catch (e) { console.debug('[TOC C3] accounts/check failed', e); }
+            } catch (e) { console.debug('[TOC C3] accounts/check failed'); }
             return accountIdsCache;
         };
 
@@ -2499,39 +2362,18 @@ window.TOC.Virtual = (function () {
         };
 
         const fetchConversation = async () => {
-            const enabled = await isEnabled();
-            if (!enabled) {
-                // isEnabled() already logged the specific reason.
-                return null;
-            }
-            const url = location.href;
-            const isShare = url.includes('/share/');
-            let shareId = null;
-            let convId = null;
-            if (isShare) {
-                const m = url.match(/\/share\/([a-f0-9-]+)/);
-                if (m) shareId = m[1];
-            } else {
-                const m = url.match(/\/c\/([a-f0-9-]+)/);
-                if (m) convId = m[1];
-            }
-            if (!shareId && !convId) {
-                console.log('[TOC C3] No conversation ID found');
-                return null;
-            }
+            const ref = chatgptApi.conversationRef();
+            if (!ref) return null;
+            const { id: convId, kind } = ref;
 
             try {
                 let data = null;
-                if (shareId) {
-                    console.log(`[TOC C3] Fetching /share/${shareId}`);
+                if (kind === 'share') {
                     try {
-                        const res = await fetchWithTimeout(apiUrl(`/backend-api/share/${shareId}`), {
-                            credentials: 'include',
-                            headers: { Accept: 'application/json' },
-                        });
+                        const res = await chatgptApi.share(convId);
                         if (res && res.ok) data = await res.json();
                         else console.warn(`[TOC C3] Share fetch failed: ${res && res.status}`);
-                    } catch (e) { console.warn('[TOC C3] Share fetch error', e); }
+                    } catch (e) { console.warn('[TOC C3] Share fetch error'); }
                 } else {
                     // Logged-in conversation: Bearer token required.
                     // Two endpoint candidates + completeness validation. The
@@ -2546,37 +2388,24 @@ window.TOC.Virtual = (function () {
                     // uses and it answered 200 in ~3 s live, while the
                     // `include_full_conversation=true` variant returned 403 for this
                     // account — so it is kept only as a secondary candidate.
-                    const candidates = [
-                        apiUrl(`/backend-api/conversation/${convId}`),
-                        apiUrl(`/backend-api/conversation/${convId}?include_full_conversation=true`),
-                    ];
                     let token = await resolveToken();
                     let refreshed = false;
                     let escalated = false;
-                    for (const candidate of candidates) {
+                    for (const full of [false, true]) {
                         if (!token) { console.warn('[TOC C3] No token available for /c/ fetch'); break; }
                         let res = null;
                         let json = null;
-                        const doFetch = async (extraHeaders) => {
-                            res = await fetchWithTimeout(candidate, {
-                                ...API_FETCH_INIT,
-                                credentials: 'include',
-                                headers: {
-                                    Accept: 'application/json',
-                                    Authorization: `Bearer ${token}`,
-                                    ...(extraHeaders || {}),
-                                },
-                            }, CONVERSATION_TIMEOUT_MS);
+                        const doFetch = async (accountId) => {
+                            res = await chatgptApi.conversation(convId, token, full, accountId);
                             try { json = await res.json(); } catch (e) { json = null; }
                         };
                         try {
-                            console.log(`[TOC C3] Fetching /backend-api/conversation/${convId}`);
                             await doFetch();
-                        } catch (e) { console.warn('[TOC C3] Fetch error', e); continue; }
+                        } catch (e) { console.warn('[TOC C3] Fetch error'); continue; }
                         // Ladder rung 1: classified auth failure → refresh token ONCE.
                         if (!res.ok && isAuthFailure(res.status, json) && !refreshed) {
                             refreshed = true;
-                            console.log(`[TOC C3] Auth failure ${res.status} (${authCodeOf(json) || 'no code'}), refreshing token once`);
+                            console.log(`[TOC C3] Auth failure ${res.status}, refreshing token once`);
                             clearCachedToken();
                             const fresh = await fetchSessionToken();
                             if (fresh) {
@@ -2591,13 +2420,13 @@ window.TOC.Virtual = (function () {
                             escalated = true;
                             const accountIds = await resolveAccountIds();
                             for (const accId of accountIds) {
-                                console.log(`[TOC C3] Workspace escalation with ChatGPT-Account-Id ${accId.slice(0, 8)}…`);
-                                try { await doFetch({ 'ChatGPT-Account-Id': accId }); } catch (e) { break; }
+                                console.log('[TOC C3] Trying workspace fallback');
+                                try { await doFetch(accId); } catch (e) { break; }
                                 if (res.ok) break;
                             }
                         }
                         if (!res || !res.ok) {
-                            console.warn(`[TOC C3] Candidate failed: ${res && res.status} (${authCodeOf(json) || 'no code'})`);
+                            console.warn(`[TOC C3] Candidate failed: ${res && res.status}`);
                             continue;
                         }
                         const mapping = json && (json.mapping || (json.conversation && json.conversation.mapping));
@@ -2625,7 +2454,6 @@ window.TOC.Virtual = (function () {
                 }
 
                 if (!data) return null;
-                console.log(`[TOC C3] Fetched ${JSON.stringify(Object.keys(data)).slice(0, 100)}`);
 
                 // Parse
                 let messages = [];
@@ -2703,7 +2531,7 @@ window.TOC.Virtual = (function () {
                 return messages;
 
             } catch (e) {
-                console.warn('[TOC C3] Fetch error', e);
+                console.warn('[TOC C3] Fetch error');
                 return null;
             }
         };
@@ -2725,7 +2553,7 @@ window.TOC.Virtual = (function () {
             try {
                 const currentId = (Identity && Identity.getCurrentId()) || location.href;
                 if (requestConvId !== currentId) {
-                    console.log(`[TOC C3] Discarding response for ${requestConvId} (now at ${currentId})`);
+                    console.log('[TOC C3] Discarding response after conversation change');
                     return 0;
                 }
             } catch (e) { return 0; }
@@ -2784,12 +2612,12 @@ window.TOC.Virtual = (function () {
                 console.log(`[TOC C3] Merged ${eligible.length} messages, store now ${store.size()}`);
                 return eligible.length;
             } catch (e) {
-                console.warn('[TOC C3] Merge failed, keeping C1/C6 data', e);
+                console.warn('[TOC C3] Merge failed, keeping C1/C6 data');
                 return 0;
             }
         };
 
-        return { isEnabled, fetchConversation, fetchAndMerge, extractToken, isChatGPTConversationPage, clearCachedToken };
+        return { fetchConversation, fetchAndMerge, extractToken, isChatGPTConversationPage, clearCachedToken };
     })();
 
     // Invalidate stale async work on SPA navigation and abort in-flight C7.

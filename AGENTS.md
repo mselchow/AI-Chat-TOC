@@ -47,6 +47,7 @@ ChatGPT Outline for Firefox/
 │   ├── main.js                # Router, platform configuration & lifecycle orchestration
 │   ├── ui.js                  # TOC DOM construction, drag & resize, animations, events
 │   ├── themes.js              # Theme manager, platform colors, settings persistence
+│   ├── chatgpt-api.js         # Allowlisted ChatGPT requests and response deadlines
 │   ├── virtual.js             # ChatGPT multi-strategy virtualization & precision navigator
 │   ├── store.js               # Active-conversation outline index in memory
 │   ├── storage.js             # Allowlisted UI preferences and legacy cache cleanup
@@ -115,7 +116,7 @@ Whenever modifying code in `src/`, preserve these core rules:
 - `C3` (ChatGPT conversation API) is **ALWAYS on (v1.9.3)** — it is load-bearing for navigation: the ratio jump and the pagination hold both read `apiIndex`/`apiTotal`. The old `experimentalAPI` opt-out setting was removed from the popup (stale stored `false` values are ignored, so pre-1.9.3 opt-outs are migrated automatically). Do not reintroduce a DOM-only mode. `/share/` is always enabled (no auth needed).
 - After a successful merge, `C3` stamps `apiIndex` (position in the API's linear branch) on every message and sets `store.apiTotal`. Those two values make the Navigator's ratio jump exact. Keep them in the in-memory store through `add`, `update`, and `replaceAll`.
 - `mergeC3Data` matches by exact message UUID first (C6 keys new-UI records with the API's own UUIDs); index/prefix matching stays only for legacy bar stubs.
-- Fetch hardening (v2.0.0): two endpoint candidates, a `current_node → parent` completeness walk (a truncated mapping must never seed the outline), a body-covering deadline wrapper (`fetchWithTimeout` — 10 s session/accounts-check, 30 s `CONVERSATION_TIMEOUT_MS` for mapping + pagination pages), `API_FETCH_INIT` on backend-api calls only, a classified auth ladder (404-as-auth → token refresh once → workspace escalation once via `resolveAccountIds()`), and a **bounded** paginated fallback (`MAX_PAGES = 5`).
+- C3 uses the named operations in `chatgpt-api.js` for the [documented Firefox request paths](README.md#packaged-firefox-network-paths). Preserve both mapping candidates, the `current_node → parent` completeness walk, deadlines for headers and bodies (10 s for session, accounts and share, 30 s for mapping and pagination), the classified auth ladder (404-as-auth → token refresh once → workspace escalation once via `resolveAccountIds()`), and bounded pagination (`MAX_PAGES = 5`).
 
 11. **The Navigator Never Lies (v1.9.2)**:
 

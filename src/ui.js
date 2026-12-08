@@ -903,10 +903,18 @@ window.TOC.UI = class UI {
         document.addEventListener("click", (e) => this.handleDocumentClick(e), true);
         document.addEventListener("keydown", (e) => this.handleKeyDown(e), true);
 
-        // Listen for messages from background script (Native Commands API)
+        // UI commands from the background page and popup.
         const api = (typeof chrome !== 'undefined' && chrome.runtime) ? chrome : (typeof browser !== 'undefined' && browser.runtime) ? browser : null;
         if (api) {
-            api.runtime.onMessage.addListener((request) => {
+            const firefoxBuild = api.runtime.getManifest().manifest_version === 2;
+            api.runtime.onMessage.addListener((request, sender) => {
+                if (!request || typeof request !== 'object' || Array.isArray(request)
+                    || Object.keys(request).length !== 1 || !Object.hasOwn(request, 'action')) return;
+                if (firefoxBuild) {
+                    const source = request.action === "toggle-toc" ? "_generated_background_page.html" : "popup.html";
+                    if (location.origin !== 'https://chatgpt.com' || sender?.id !== api.runtime.id
+                        || sender.tab || sender.url !== api.runtime.getURL(source)) return;
+                }
                 if (request.action === "toggle-toc") {
                     this.toggleTOC();
                 } else if (request.action === "reset-toc-layout") {
