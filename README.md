@@ -1,6 +1,6 @@
 # ChatGPT Outline for Firefox
 
-A Firefox-only fork of [AI Chat TOC](https://github.com/harshmann10/AI-Chat-TOC) for navigating long ChatGPT conversations. Firefox content scripts and keyboard routing are scoped to `https://chatgpt.com`. The package requests the ChatGPT host permission and `storage` and exposes no web-accessible resources. The session, account, conversation, pagination, and shared-chat requests target ChatGPT's origin. The popup's sponsor link opens a tab on user click and requires no additional host permission.
+A Firefox-only fork of [AI Chat TOC](https://github.com/harshmann10/AI-Chat-TOC) for navigating long ChatGPT conversations. Firefox content scripts and keyboard routing are scoped to `https://chatgpt.com`. The package requests the ChatGPT host permission and `storage` and exposes no web-accessible resources.
 
 The fork starts at **0.1.0** and uses an independent numeric `MAJOR.MINOR.PATCH` version in the Firefox manifest. Its stable Firefox add-on ID is `{bd5f6873-abc3-40de-b590-9daedf9aade7}`. The upstream baseline is [release v2.0.0](https://github.com/harshmann10/AI-Chat-TOC/releases/tag/v2.0.0) at [`e18513c40f72ffc5d743b65270d2300240ef8022`](https://github.com/harshmann10/AI-Chat-TOC/commit/e18513c40f72ffc5d743b65270d2300240ef8022).
 
@@ -14,12 +14,31 @@ On install, update, or Firefox startup, the fork removes legacy outline records,
 
 The development harness no longer saves reports to site storage. If you explicitly saved a report with an older development build, its `toc-test-report` entry is in ChatGPT site storage, outside the fork's migration.
 
+## Packaged Firefox network paths
+
+The isolated content script uses [`src/chatgpt-api.js`](src/chatgpt-api.js) for every direct request. All requests use `GET` on the exact HTTPS origin `https://chatgpt.com` with `credentials: 'include'`, no request body or referrer, and redirect rejection.
+
+| Path and allowed query | Purpose | Explicit auth headers |
+| --- | --- | --- |
+| `/api/auth/session` | Get a session token when the page does not already supply one, or refresh it after an auth failure | None |
+| `/backend-api/accounts/check/v4-2023-04-27` | List account IDs for the bounded workspace retry after token refresh | None |
+| `/backend-api/conversation/<id>` with no query or `?include_full_conversation=true` | Read the active branch. C3 tries the plain request first and checks mapping completeness | Bearer token, with `ChatGPT-Account-Id` only for workspace retries |
+| `/backend-api/conversations/<id>/messages?num_turns=100&include_has_versions=true`, optionally with `&before=<cursor>` | Bounded fallback when neither mapping candidate is usable | Bearer token |
+| `/backend-api/share/<id>` | Read a public shared chat | None |
+
+The helper constructs paths from UUIDs and encodes the optional pagination cursor as one query value. It rejects credentials embedded in the URL and never forwards caller-supplied URLs, methods, bodies, or headers. The extension reads a token from existing ChatGPT script text or the session response and keeps it in memory. API diagnostics omit bodies, tokens, account IDs, and request URLs.
+
+- **Messaging and background.** The background handles storage cleanup and sends the keyboard command. The popup sends a layout reset. Both are internal extension messages with a single action field and no network operation. The content script checks the sender and source page for each action. The package has no XHR, WebSocket, beacon, page-message network bridge, or injected page-world script. The development harness ships only in unpacked dev builds.
+- **ChatGPT page behavior.** Native navigation writes a validated message UUID to the current ChatGPT URL and dispatches `popstate`. ChatGPT's own router performs any resulting requests. Scanning, scrolling, and clicking existing ChatGPT controls can also cause ChatGPT itself to load older turns. Page navigation events carry no privileged request payload.
+- **Resource loading and external links.** The popup loads bundled scripts, CSS and an icon. The content stylesheet uses inline data-URI masks. Outline links target page fragments and exports use local blob URLs. The only external link is the static GitHub Sponsors URL, which opens on user click and contains no chat or account data.
+- **Scope.** The Firefox MV2 CSP restricts extension pages to packaged scripts, styles, and images and disallows their network connections. The content script's direct requests are checked by the helper. These controls and the host permission leave ChatGPT's own traffic and the rest of the browser outside their scope. [Mozilla's extension CSP documentation](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_Security_Policy)
+
 ## Build and temporarily load on Linux
 
 With PowerShell 7 (`pwsh`) available, run from the repository root:
 
 ```bash
-node --test scripts/test-memory-only-storage.js
+node --test scripts/test-memory-only-storage.js scripts/test-chatgpt-network.js
 pwsh -NoProfile -File ./build.ps1
 unzip -t firefox.zip
 python3 scripts/check-firefox-package.py firefox.zip

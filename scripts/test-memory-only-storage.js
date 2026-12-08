@@ -198,6 +198,7 @@ test('API-derived prompts and answers are searchable and navigable without stora
     let mergeFromApi;
     Object.assign(context, {
         location: new URL(url),
+        URL, URLSearchParams, AbortController,
         history: {},
         addEventListener() {},
         removeEventListener() {},
@@ -224,10 +225,10 @@ test('API-derived prompts and answers are searchable and navigable without stora
         fetch: async (requestUrl, options) => {
             assert.equal(requestUrl, `https://chatgpt.com/backend-api/conversation/${conversationId}`);
             assert.equal(options.headers.Authorization, `Bearer ${chat.accessToken}`);
-            return { ok: true, status: 200, json: async () => ({ mapping, current_node: 'answer' }) };
+            return { url: requestUrl, ok: true, status: 200, json: async () => ({ mapping, current_node: 'answer' }) };
         },
     });
-    for (const file of ['store.js', 'virtual.js']) {
+    for (const file of ['store.js', 'chatgpt-api.js', 'virtual.js']) {
         vm.runInContext(source(file), context, { filename: file });
     }
     const { Virtual, StoreManager, SearchManager } = context.TOC;

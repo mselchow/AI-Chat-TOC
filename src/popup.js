@@ -19,23 +19,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (e) { /* ignore */ }
     }
 
-    // ── External links (MV2 / MV3 safe tab opener) ───────────────
-    document.addEventListener('click', (e) => {
-        const link = e.target.closest('a[href]');
-        if (!link) return;
-        const href = link.getAttribute('href');
-        if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
-            e.preventDefault();
-            const api = (typeof chrome !== 'undefined' && chrome.tabs)
-                ? chrome
-                : (typeof browser !== 'undefined' && browser.tabs)
-                    ? browser
-                    : null;
-            if (api && api.tabs && api.tabs.create) {
-                api.tabs.create({ url: href });
-            } else {
-                window.open(href, '_blank', 'noopener,noreferrer');
-            }
+    // Open the static sponsor link in a tab on a user click.
+    document.querySelector('.header-sponsor-btn')?.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (!e.isTrusted) return;
+        const url = 'https://github.com/sponsors/harshmann10';
+        const api = globalThis.chrome?.tabs ? chrome : globalThis.browser;
+        if (api?.tabs?.create) {
+            api.tabs.create({ url });
+        } else {
+            window.open(url, '_blank', 'noopener,noreferrer');
         }
     });
 

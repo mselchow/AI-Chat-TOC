@@ -43,6 +43,7 @@
         "themes.js",
         "storage.js",
         "store.js",
+        "chatgpt-api.js",
         "virtual.js",
         "ui.js",
         "main.js",
