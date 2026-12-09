@@ -7,9 +7,8 @@
  * - Logged-in chats at /c/{id} use GET /backend-api/conversation/{id}
  *   with Authorization: Bearer <accessToken> + API_FETCH_INIT hardening.
  * - Shared chats at /share/{id} use GET /backend-api/share/{id} with no token.
- * - v1.9.4 auth ladder: a classified auth failure (401/403, or the
- *   404-as-auth `conversation_inaccessible` body) refreshes the token once,
- *   then escalates the workspace once via ChatGPT-Account-Id.
+ * - Production C3 refreshes the token once after a classified auth failure
+ *   and keeps mapping and pagination within the current session workspace.
  * - Responses carry a `mapping` tree (walk the active branch) and, for shared
  *   chats, may also carry `linear_conversation` as fallback.
  * - Only visible user + assistant turns count; system/tool/hidden nodes excluded.
