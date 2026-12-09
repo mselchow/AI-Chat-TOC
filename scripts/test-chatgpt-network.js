@@ -185,3 +185,250 @@ test('C3 refreshes a classified 404, tries the workspace and full mapping, then 
     assert.deepEqual(Array.from(messages, message => message.id), [account, id]);
     assert.equal(messages.apiTotal, 2);
 });
+
+function setupC3(respond, scriptToken = null) {
+    const location = new URL(origin + '/c/' + id);
+    const events = new EventTarget();
+    const calls = [];
+    let now = Date.parse('2026-01-01T00:00:00Z');
+    let urlChanged;
+    let nextTimer = 0;
+    const timers = new Map();
+    const { Virtual } = load(['chatgpt-api.js', 'virtual.js'], {
+        location,
+        TOC: { ConversationIdentity: {
+            getCurrentId: () => location.pathname.split('/').pop(),
+            onUrlChange: callback => { urlChanged = callback; },
+        } },
+        addEventListener: events.addEventListener.bind(events),
+        Date: class extends Date { static now() { return now; } },
+        atob,
+        setTimeout: (callback, delay) => {
+            timers.set(++nextTimer, { callback, due: now + delay });
+            return nextTimer;
+        },
+        clearTimeout: timer => timers.delete(timer),
+        document: { querySelectorAll: () => scriptToken ? [{ textContent: JSON.stringify({ accessToken: scriptToken }) }] : [] },
+        fetch: async (url, { headers, cache }) => {
+            const path = new URL(url).pathname;
+            calls.push({ path, bearer: headers.Authorization, cache });
+            const [status, body] = await respond(path, headers.Authorization);
+            return { url, status, ok: status === 200, json: async () => body };
+        },
+    });
+    return {
+        calls,
+        fetchConversation: Virtual.C3.fetchConversation,
+        advance: ms => {
+            now += ms;
+            for (const [timer, { callback, due }] of timers) {
+                if (due > now) continue;
+                timers.delete(timer);
+                callback();
+            }
+        },
+        navigate: path => {
+            location.href = origin + path;
+            urlChanged?.(location.pathname.split('/').pop(), location.href);
+        },
+        lifecycle: type => events.dispatchEvent(new Event(type)),
+    };
+}
+
+const sessionPath = '/api/auth/session';
+const mapping = {
+    current_node: id,
+    mapping: { [id]: { message: { id, author: { role: 'user' }, content: { parts: ['Synthetic prompt'] } } } },
+};
+
+test('C3 reuses a session within its TTL and respects an earlier session expiry', async () => {
+    let sessions = 0;
+    const c3 = setupC3(path => path === sessionPath
+        ? [200, { accessToken: 'session.' + ++sessions, ...(sessions === 1 && { expires: '2026-01-01T00:00:10Z' }) }]
+        : [200, mapping]);
+    await c3.fetchConversation();
+    c3.advance(9000);
+    await c3.fetchConversation();
+    c3.advance(1000);
+    await c3.fetchConversation();
+    c3.advance(59000);
+    await c3.fetchConversation();
+    c3.advance(1000);
+    await c3.fetchConversation();
+    assert.deepEqual(c3.calls.filter(call => call.bearer).map(call => call.bearer), [
+        'Bearer session.1', 'Bearer session.1', 'Bearer session.2', 'Bearer session.2', 'Bearer session.3',
+    ]);
+    assert.ok(c3.calls.filter(call => call.path === sessionPath).every(call => call.cache === 'no-store'));
+});
+
+test('C3 discards an expired bootstrap bearer and uses the existing session endpoint', async () => {
+    const expired = Buffer.from(JSON.stringify({ exp: Date.parse('2026-01-01T00:00:00Z') / 1000 })).toString('base64url');
+    const c3 = setupC3(path => path === sessionPath ? [200, { accessToken: token }] : [200, mapping],
+        'header.' + expired + '.signature');
+    await c3.fetchConversation();
+    assert.deepEqual(c3.calls.map(call => call.bearer), [undefined, 'Bearer ' + token]);
+});
+
+test('C3 shares a pending acquisition across concurrent callers', async () => {
+    const c3 = setupC3(path => path === sessionPath ? [200, { accessToken: token }] : [200, mapping]);
+    const results = await Promise.all([c3.fetchConversation(), c3.fetchConversation()]);
+    assert.ok(results.every(result => result?.length === 1));
+    assert.equal(c3.calls.filter(call => call.path === sessionPath).length, 1);
+});
+
+test('C3 coalesces refreshes even when a rejection for the old bearer arrives late', async () => {
+    let finishOldRequest;
+    const oldRequest = new Promise(resolve => { finishOldRequest = resolve; });
+    let oldCalls = 0;
+    let freshCalls = 0;
+    const c3 = setupC3((path, bearer) => {
+        if (path === sessionPath) return [200, { accessToken: 'fresh.token' }];
+        if (bearer === 'Bearer ' + token) return ++oldCalls === 1 ? [401, {}] : oldRequest;
+        freshCalls++;
+        return [200, mapping];
+    }, token);
+    const first = c3.fetchConversation();
+    const second = c3.fetchConversation();
+    assert.equal((await first)?.length, 1);
+    finishOldRequest([401, {}]);
+    assert.equal((await second)?.length, 1);
+    assert.equal(freshCalls, 2);
+    assert.equal(c3.calls.filter(call => call.path === sessionPath).length, 1);
+});
+
+test('C3 ignores a late session response after a route boundary or pagehide', async () => {
+    for (const transition of ['route', 'pagehide']) {
+        let finishOldSession;
+        const oldSession = new Promise(resolve => { finishOldSession = resolve; });
+        let sessions = 0;
+        const c3 = setupC3(path => path === sessionPath
+            ? (++sessions === 1 ? oldSession : [200, { accessToken: 'new.token' }])
+            : [200, mapping]);
+        const stale = c3.fetchConversation();
+        if (transition === 'route') {
+            c3.navigate('/auth/logout');
+            c3.navigate('/w/synthetic-workspace/c/' + id);
+        } else {
+            c3.lifecycle('pagehide');
+            c3.lifecycle('pageshow');
+        }
+        assert.equal((await c3.fetchConversation())?.length, 1);
+        finishOldSession([200, { accessToken: 'old.token' }]);
+        assert.equal(await stale, null);
+        await c3.fetchConversation();
+        assert.deepEqual(c3.calls.filter(call => call.bearer).map(call => call.bearer), [
+            'Bearer new.token', 'Bearer new.token',
+        ]);
+    }
+});
+
+test('C3 keeps terminally rejected credentials out of the cache', async () => {
+    let authorized = false;
+    const c3 = setupC3(path => {
+        if (path === sessionPath) return [200, { accessToken: authorized ? 'usable.token' : 'rejected.token' }];
+        if (path.includes('/accounts/check')) return [200, { accounts: {} }];
+        return authorized ? [200, mapping] : [403, {}];
+    }, token);
+    assert.equal(await c3.fetchConversation(), null);
+    assert.equal(c3.calls.filter(call => call.path === sessionPath).length, 1);
+    authorized = true;
+    assert.equal((await c3.fetchConversation())?.length, 1);
+    assert.equal(c3.calls.at(-1).bearer, 'Bearer usable.token');
+});
+
+test('C3 reuses the bearer across ordinary chat routes and permalink query changes', async () => {
+    const c3 = setupC3(path => path === sessionPath ? [200, { accessToken: token }] : [200, mapping]);
+    assert.equal((await c3.fetchConversation())?.apiTotal, 1);
+    c3.navigate('/c/' + id + '?message=' + account);
+    assert.equal((await c3.fetchConversation())?.apiTotal, 1);
+    c3.navigate('/c/' + account);
+    assert.equal((await c3.fetchConversation())?.apiTotal, 1);
+    assert.equal(c3.calls.filter(call => call.path === sessionPath).length, 1);
+});
+
+test('C3 leaves the bootstrap bearer behind after a workspace route change', async () => {
+    const c3 = setupC3(path => path === sessionPath ? [200, { accessToken: 'workspace.token' }] : [200, mapping], token);
+    await c3.fetchConversation();
+    c3.navigate('/w/synthetic-workspace/c/' + id);
+    await c3.fetchConversation();
+    assert.deepEqual(c3.calls.filter(call => call.bearer).map(call => call.bearer), [
+        'Bearer ' + token, 'Bearer workspace.token',
+    ]);
+});
+
+test('C3 keeps pagination available after an authorized mapping candidate is incomplete', async () => {
+    let mappingCalls = 0;
+    const c3 = setupC3(path => {
+        if (path === sessionPath) return [200, { accessToken: token }];
+        if (path.includes('/accounts/check')) return [200, { accounts: {} }];
+        if (path.includes('/messages')) return [200, { messages: [mapping.mapping[id].message] }];
+        return ++mappingCalls === 1 ? [200, { current_node: id, mapping: { [id]: { parent: 'missing' } } }] : [403, {}];
+    });
+    const messages = await c3.fetchConversation();
+    assert.equal(messages?.apiTotal, 1);
+    assert.equal(c3.calls.at(-1)?.path, '/backend-api/conversations/' + id + '/messages');
+    assert.equal(c3.calls.filter(call => call.path === sessionPath).length, 2);
+});
+
+test('C3 joins an in-flight refresh after simultaneous authorization failures', async () => {
+    let finishRefresh;
+    const refresh = new Promise(resolve => { finishRefresh = resolve; });
+    const c3 = setupC3((path, bearer) => {
+        if (path === sessionPath) return refresh;
+        return bearer === 'Bearer ' + token ? [401, {}] : [200, mapping];
+    }, token);
+    const results = Promise.all([c3.fetchConversation(), c3.fetchConversation()]);
+    await new Promise(resolve => setImmediate(resolve));
+    const sessionCalls = c3.calls.filter(call => call.path === sessionPath).length;
+    finishRefresh([200, { accessToken: 'fresh.token' }]);
+    assert.ok((await results).every(result => result?.apiTotal === 1));
+    assert.equal(sessionCalls, 1);
+});
+
+test('C3 clears the refreshed bearer after a final pagination rejection', async () => {
+    let sessions = 0;
+    let mappingAvailable = false;
+    const c3 = setupC3(path => {
+        if (path === sessionPath) return [200, { accessToken: 'session.' + ++sessions }];
+        if (path.includes('/messages')) return [401, {}];
+        return mappingAvailable ? [200, mapping] : [404, { detail: { code: 'conversation_not_found' } }];
+    }, token);
+    assert.equal(await c3.fetchConversation(), null);
+    assert.equal(sessions, 1);
+    mappingAvailable = true;
+    assert.equal((await c3.fetchConversation())?.apiTotal, 1);
+    assert.equal(c3.calls.at(-1).bearer, 'Bearer session.2');
+});
+
+test('C3 retires a rejected bearer after switching chats within the same auth scope', async () => {
+    let finishOldRequest;
+    const firstRequest = new Promise(resolve => { finishOldRequest = resolve; });
+    const c3 = setupC3((path, bearer) => {
+        if (path === sessionPath) return [200, { accessToken: 'fresh.token' }];
+        return bearer === 'Bearer ' + token ? firstRequest : [200, mapping];
+    }, token);
+    const stale = c3.fetchConversation();
+    await new Promise(resolve => setImmediate(resolve));
+    c3.navigate('/c/' + account);
+    finishOldRequest([401, {}]);
+    assert.equal(await stale, null);
+    assert.equal((await c3.fetchConversation())?.apiTotal, 1);
+    assert.deepEqual(c3.calls.map(call => call.bearer), ['Bearer ' + token, undefined, 'Bearer fresh.token']);
+});
+
+test('the API keeps authorization status when its response body misses the deadline', async () => {
+    for (const status of [401, 403, 200]) {
+        const { chatgptApi } = load('chatgpt-api.js', {
+            location: new URL(origin + '/c/' + id),
+            setTimeout: setImmediate,
+            clearTimeout: clearImmediate,
+            fetch: async url => ({
+                url, status, ok: status === 200,
+                json: () => new Promise(() => {}),
+            }),
+        });
+        const result = await chatgptApi.conversation(id, token);
+        assert.equal(result.ok, false);
+        assert.equal(result.status, status === 200 ? 0 : status);
+    }
+});

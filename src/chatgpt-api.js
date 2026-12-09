@@ -61,7 +61,8 @@
                 ]);
                 return { ok: response.ok, status: response.status, json: async () => body };
             } catch {
-                const status = controller.signal.aborted ? 0 : response.status;
+                const authStatus = response.status === 401 || response.status === 403;
+                const status = controller.signal.aborted && !authStatus ? 0 : response.status;
                 controller.abort();
                 return failed(status);
             }
@@ -105,7 +106,7 @@
         conversationRef,
         isId,
         isBearerToken,
-        session: () => request('/api/auth/session', {}, shortTimeout),
+        session: () => request('/api/auth/session', {}, shortTimeout, 'no-store'),
         accounts: () => request('/backend-api/accounts/check/v4-2023-04-27', acceptsJSON, shortTimeout, 'no-store'),
         share: id => isId(id) ? request(`/backend-api/share/${id}`, acceptsJSON, shortTimeout) : failed(),
         conversation,

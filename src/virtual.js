@@ -2083,37 +2083,105 @@ window.TOC.Virtual = (function () {
     // C3: ChatGPT API outline source
     // -------------------------------------------------------------------------
     const C3 = (function () {
-        // Session-only token cache.
-        let cachedToken = null;
-        let cachedTokenAt = 0;
-        const TOKEN_TTL_MS = 10 * 60 * 1000;
+        const TOKEN_TTL_MS = 60_000;
+        let auth = null;
+        let pageActive = true;
+        // Bootstrap script text can outlive the session it was rendered for.
+        let canUseBootstrap = true;
 
-        // C3 is ChatGPT-only: active site must be a supported conversation URL.
         const isChatGPTConversationPage = () => chatgptApi.conversationRef() !== null;
 
+        const clearToken = state => {
+            clearTimeout(state.expiryTimer);
+            state.token = null;
+        };
+
+        const syncAuthScope = () => {
+            const ref = chatgptApi?.conversationRef();
+            const scope = pageActive && ref?.kind === 'c'
+                ? location.pathname.replace(/\/c\/[^/]+\/?$/, '') : null;
+            if (auth && auth.scope !== scope) {
+                canUseBootstrap = false;
+                clearToken(auth);
+                auth = null;
+            }
+            if (!auth && scope !== null) {
+                auth = { scope, token: null, pendingToken: null, pendingAccounts: null, expiryTimer: null };
+            }
+            return auth;
+        };
+
+        window.addEventListener?.('pagehide', () => {
+            pageActive = false;
+            canUseBootstrap = false;
+            syncAuthScope();
+        });
+        window.addEventListener?.('pageshow', () => { pageActive = true; });
+        syncAuthScope();
+
         const extractToken = () => {
-            // Primary: regex on script tags
-            const scripts = document.querySelectorAll('script');
-            for (const s of scripts) {
-                const m = s.textContent.match(/"accessToken":"([^"]+)"/);
-                if (m && chatgptApi.isBearerToken(m[1])) return m[1];
+            for (const script of document.querySelectorAll('script')) {
+                const match = script.textContent.match(/"accessToken":"([^"]+)"/);
+                if (match && chatgptApi.isBearerToken(match[1])) return match[1];
             }
             return null;
+        };
+
+        const isUsable = token => token?.expiresAt > Date.now();
+
+        const makeToken = (value, sessionExpiry) => {
+            if (!chatgptApi.isBearerToken(value)) return null;
+            let expiresAt = Date.now() + TOKEN_TTL_MS;
+            if (Number.isFinite(sessionExpiry)) expiresAt = Math.min(expiresAt, sessionExpiry);
+            // An unverified JWT claim can only shorten the cache lifetime.
+            const parts = value.split('.');
+            if (parts.length === 3) {
+                try {
+                    const { exp } = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+                    if (Number.isFinite(exp)) expiresAt = Math.min(expiresAt, exp * 1000);
+                } catch { /* opaque bearer or unreadable expiry */ }
+            }
+            const token = { value, expiresAt, refreshStarted: false };
+            return isUsable(token) ? token : null;
         };
 
         const fetchSessionToken = async () => {
             try {
                 const res = await chatgptApi.session();
-                if (res && res.ok) {
-                    const data = await res.json();
-                    if (chatgptApi.isBearerToken(data?.accessToken)) {
-                        return data.accessToken;
-                    }
-                    console.debug('[TOC C3] Session response had no usable accessToken');
-                    return null;
-                }
-            } catch (e) { console.debug('[TOC C3] Session fetch failed'); }
-            return null;
+                if (!res.ok) return null;
+                const data = await res.json();
+                return makeToken(data?.accessToken, Date.parse(data?.expires));
+            } catch {
+                console.debug('[TOC C3] Session fetch failed');
+                return null;
+            }
+        };
+
+        const rememberToken = (state, token) => {
+            state.token = token;
+            state.expiryTimer = setTimeout(() => clearToken(state), Math.max(0, token.expiresAt - Date.now()));
+            return token;
+        };
+
+        const resolveToken = async (state, rejected) => {
+            if (syncAuthScope() !== state) return null;
+            if (isUsable(state.token)) return state.token;
+            clearToken(state);
+            if (state.pendingToken) return state.pendingToken;
+            if (rejected?.refreshStarted) return null;
+            if (rejected) rejected.refreshStarted = true;
+
+            if (canUseBootstrap) {
+                canUseBootstrap = false;
+                const token = makeToken(extractToken());
+                if (token) return rememberToken(state, token);
+            }
+
+            state.pendingToken = fetchSessionToken().then(token => {
+                if (syncAuthScope() !== state || !isUsable(token)) return null;
+                return rememberToken(state, token);
+            }).finally(() => { state.pendingToken = null; });
+            return state.pendingToken;
         };
 
         const MAX_PAGES = 5; // bounded pagination for mega-chats
@@ -2149,6 +2217,20 @@ window.TOC.Virtual = (function () {
             return AUTH_FAIL_MESSAGE_RE.test(message);
         };
 
+        // All Bearer responses, including final retries, can retire the exact
+        // cached credential they used. A late failure cannot evict a replacement.
+        const fetchAuthorized = async (state, isCurrent, token, send) => {
+            if (!isCurrent() || !isUsable(token)) return null;
+            const response = await send(token.value);
+            if (syncAuthScope() !== state) return null;
+            let json = null;
+            try { json = await response.json(); } catch { /* status may still classify the failure */ }
+            if (syncAuthScope() !== state) return null;
+            const rejected = !response.ok && isAuthFailure(response.status, json);
+            if (rejected && state.token === token) clearToken(state);
+            return isCurrent() ? { ok: response.ok, status: response.status, json, rejected } : null;
+        };
+
         /**
          * A truncated mapping (partial response) looks like a short conversation.
          * Walk current_node → parent to the root: if any hop is missing the
@@ -2179,39 +2261,25 @@ window.TOC.Virtual = (function () {
          * newest-first chunks; each older page is fetched with `before=<cursor>`
          * and prepended. Returns oldest→newest, or null when unavailable.
          */
-        const fetchPaginatedMessages = async (convId) => {
-            let token = await resolveToken();
-            if (!token) return null;
+        const fetchPaginatedMessages = async (convId, state, isCurrent, token) => {
             let all = [];
             let cursor = '';
             let refreshed = false;
             for (let page = 0; page < MAX_PAGES; page++) {
-                const doFetch = () => chatgptApi.messages(convId, token, cursor);
-                let res;
-                let json = null;
-                try {
-                    res = await doFetch();
-                    try { json = await res.json(); } catch (e) { json = null; }
-                } catch (e) { break; }
-                // Auth failure (incl. 404-as-auth): refresh the token ONCE
-                // and retry the current page (v1.9.4 — a mid-pagination 401
-                // previously abandoned the whole fallback).
-                if (res && !res.ok && isAuthFailure(res.status, json) && !refreshed) {
+                if (!isCurrent()) return null;
+                if (!isUsable(token)) token = await resolveToken(state);
+                const fetchPage = () => fetchAuthorized(state, isCurrent, token,
+                    value => chatgptApi.messages(convId, value, cursor));
+                let result = await fetchPage();
+                if (result?.rejected && !refreshed) {
                     refreshed = true;
-                    console.log(`[TOC C3] Pagination auth failure ${res.status}, refreshing token once`);
-                    clearCachedToken();
-                    const fresh = await fetchSessionToken();
-                    if (fresh) {
-                        token = fresh;
-                        cachedToken = fresh;
-                        try { cachedTokenAt = Date.now(); } catch (e) { /* ignore */ }
-                        try {
-                            res = await doFetch();
-                            try { json = await res.json(); } catch (e) { json = null; }
-                        } catch (e) { break; }
-                    }
+                    console.log(`[TOC C3] Pagination auth failure ${result.status}, refreshing token once`);
+                    token = await resolveToken(state, token);
+                    result = await fetchPage();
                 }
-                if (!res || !res.ok) break;
+                if (!isCurrent()) return null;
+                if (!result?.ok) break;
+                const { json } = result;
                 const pageMessages = Array.isArray(json && json.messages) ? json.messages : null;
                 if (!pageMessages || pageMessages.length === 0) break;
                 const seen = new Set(all.map(m => m && m.id));
@@ -2246,58 +2314,28 @@ window.TOC.Virtual = (function () {
             });
         };
 
-        // Resolve a Bearer token for the current session only: cached value
-        // within TTL, else page scripts, else /api/auth/session. Missing or
-        // expired tokens are a normal C3 failure (fallback to C1/C6).
-        const resolveToken = async () => {
-            try {
-                if (cachedToken && (Date.now() - cachedTokenAt) < TOKEN_TTL_MS) return cachedToken;
-            } catch (e) { /* ignore */ }
-            cachedToken = null;
-            let token = null;
-            try {
-                token = extractToken();
-            } catch (e) { token = null; }
-            if (!token) {
-                console.log('[TOC C3] No token in scripts, trying session');
-                token = await fetchSessionToken();
+        // Workspace escalation uses cookies and at most five account IDs.
+        // Coalesce overlapping lookups without retaining IDs between operations.
+        const resolveAccountIds = state => {
+            if (syncAuthScope() !== state) return [];
+            if (!state.pendingAccounts) {
+                state.pendingAccounts = (async () => {
+                    try {
+                        const res = await chatgptApi.accounts();
+                        if (!res.ok) return [];
+                        const { accounts } = await res.json();
+                        if (syncAuthScope() !== state || !accounts || typeof accounts !== 'object') return [];
+                        return Object.entries(accounts)
+                            .map(([key, entry]) => entry?.account?.account_id || key)
+                            .filter(value => typeof value === 'string' && value)
+                            .slice(0, 5);
+                    } catch {
+                        console.debug('[TOC C3] accounts/check failed');
+                        return [];
+                    }
+                })().finally(() => { state.pendingAccounts = null; });
             }
-            if (token) {
-                cachedToken = token;
-                try { cachedTokenAt = Date.now(); } catch (e) { cachedTokenAt = 0; }
-            }
-            return token;
-        };
-
-        const clearCachedToken = () => {
-            cachedToken = null;
-            cachedTokenAt = 0;
-        };
-
-        // Workspace escalation (v1.9.4, defensive-only — Free/Plus accounts
-        // have a single workspace): account ids for the ChatGPT-Account-Id
-        // header, from accounts/check (credentials only, no Bearer needed —
-        // live 2026-11-30: { accounts: { <id>: { account: { account_id } } }
-        // }). Memoized per page session, bounded to 5 ids.
-        let accountIdsCache = null;
-        const resolveAccountIds = async () => {
-            if (accountIdsCache) return accountIdsCache;
-            accountIdsCache = [];
-            try {
-                const res = await chatgptApi.accounts();
-                const json = await res.json();
-                const accounts = json && json.accounts;
-                if (accounts && typeof accounts === 'object') {
-                    const ids = Object.keys(accounts)
-                        .map((k) => {
-                            const acc = accounts[k] && accounts[k].account;
-                            return (acc && acc.account_id) || k;
-                        })
-                        .filter((v) => typeof v === 'string' && v);
-                    accountIdsCache = ids.slice(0, 5);
-                }
-            } catch (e) { console.debug('[TOC C3] accounts/check failed'); }
-            return accountIdsCache;
+            return state.pendingAccounts;
         };
 
         const parseMapping = (mapping, currentNode) => {
@@ -2388,47 +2426,46 @@ window.TOC.Virtual = (function () {
                     // uses and it answered 200 in ~3 s live, while the
                     // `include_full_conversation=true` variant returned 403 for this
                     // account — so it is kept only as a secondary candidate.
-                    let token = await resolveToken();
+                    const state = syncAuthScope();
+                    if (!state) return null;
+                    const isCurrent = () => syncAuthScope() === state && chatgptApi.conversationRef()?.id === convId;
+                    let token = await resolveToken(state);
                     let refreshed = false;
                     let escalated = false;
+                    let hadAuthorizedMapping = false;
                     for (const full of [false, true]) {
-                        if (!token) { console.warn('[TOC C3] No token available for /c/ fetch'); break; }
-                        let res = null;
-                        let json = null;
-                        const doFetch = async (accountId) => {
-                            res = await chatgptApi.conversation(convId, token, full, accountId);
-                            try { json = await res.json(); } catch (e) { json = null; }
-                        };
-                        try {
-                            await doFetch();
-                        } catch (e) { console.warn('[TOC C3] Fetch error'); continue; }
-                        // Ladder rung 1: classified auth failure → refresh token ONCE.
-                        if (!res.ok && isAuthFailure(res.status, json) && !refreshed) {
+                        if (!isCurrent() || !token) break;
+                        if (!isUsable(token)) token = await resolveToken(state);
+                        const doFetch = accountId => fetchAuthorized(state, isCurrent, token,
+                            value => chatgptApi.conversation(convId, value, full, accountId));
+                        let result = await doFetch();
+                        if (result?.rejected && !refreshed) {
                             refreshed = true;
-                            console.log(`[TOC C3] Auth failure ${res.status}, refreshing token once`);
-                            clearCachedToken();
-                            const fresh = await fetchSessionToken();
+                            console.log(`[TOC C3] Auth failure ${result.status}, refreshing token once`);
+                            const fresh = await resolveToken(state, token);
                             if (fresh) {
                                 token = fresh;
-                                cachedToken = fresh;
-                                try { cachedTokenAt = Date.now(); } catch (e) { /* ignore */ }
-                                try { await doFetch(); } catch (e) { continue; }
+                                result = await doFetch();
                             }
                         }
-                        // Ladder rung 2: still failing → workspace escalation ONCE.
-                        if (!res.ok && isAuthFailure(res.status, json) && !escalated) {
+                        if (result?.rejected && !escalated && isCurrent()) {
                             escalated = true;
-                            const accountIds = await resolveAccountIds();
-                            for (const accId of accountIds) {
+                            const accountIds = await resolveAccountIds(state);
+                            for (const accountId of accountIds) {
                                 console.log('[TOC C3] Trying workspace fallback');
-                                try { await doFetch(accId); } catch (e) { break; }
-                                if (res.ok) break;
+                                result = await doFetch(accountId);
+                                if (!result || result.ok) break;
                             }
                         }
-                        if (!res || !res.ok) {
-                            console.warn(`[TOC C3] Candidate failed: ${res && res.status}`);
+                        if (!result?.ok) {
+                            // A partial mapping confirms access to this chat, so
+                            // an endpoint-specific denial can still fall back to pagination.
+                            if (escalated && !hadAuthorizedMapping) return null;
+                            console.warn(`[TOC C3] Candidate failed: ${result?.status}`);
                             continue;
                         }
+                        hadAuthorizedMapping = true;
+                        const { json } = result;
                         const mapping = json && (json.mapping || (json.conversation && json.conversation.mapping));
                         const cur = json && (json.current_node || json.current_node_id
                             || (json.conversation && (json.conversation.current_node || json.conversation.current_node_id)));
@@ -2441,8 +2478,9 @@ window.TOC.Virtual = (function () {
                     }
                     if (!data) {
                         console.log('[TOC C3] Falling back to paginated messages endpoint');
-                        const paginated = await fetchPaginatedMessages(convId);
-                        if (paginated) {
+                        if (!token || !isCurrent()) return null;
+                        const paginated = await fetchPaginatedMessages(convId, state, isCurrent, token);
+                        if (paginated && isCurrent()) {
                             paginated.forEach((m, i) => { m.apiIndex = i; });
                             try { paginated.apiTotal = paginated.length; } catch (e) { /* ignore */ }
                             console.log(`[TOC C3] Final ${paginated.length} messages with content (paginated)`);
@@ -2617,7 +2655,7 @@ window.TOC.Virtual = (function () {
             }
         };
 
-        return { fetchConversation, fetchAndMerge, extractToken, isChatGPTConversationPage, clearCachedToken };
+        return { fetchConversation, fetchAndMerge, isChatGPTConversationPage, onRouteChange: () => { syncAuthScope(); } };
     })();
 
     // Invalidate stale async work on SPA navigation and abort in-flight C7.
@@ -2635,6 +2673,8 @@ window.TOC.Virtual = (function () {
         let lastNavGenId = null;
         try { lastNavGenId = Identity.getCurrentId() || null; } catch (e) { /* ignore */ }
         Identity.onUrlChange((newId) => {
+            // Auth scope can change while the conversation ID stays the same.
+            C3.onRouteChange();
             if (newId && newId === lastNavGenId) return;
             lastNavGenId = newId;
             currentNavGen++;
