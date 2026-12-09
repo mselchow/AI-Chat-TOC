@@ -24,27 +24,19 @@ window.TOC.Virtual = (function () {
 
     // -------------------------------------------------------------------------
     // SPA navigation generation (race safety) — one monotonic counter.
-    // Every async flow captures { convId, navGen } at start and validates
+    // Every async flow captures the route context and generation and validates
     // via isCurrentSession() before applying C3/C6/C7 results or rendering.
     // -------------------------------------------------------------------------
     let currentNavGen = 0;
+    const contextKey = () => Identity?.getContextKey() || location.href;
+    const canReadChatDom = () => Identity?.canReadChatDom() !== false;
 
     function captureSession() {
-        return {
-            convId: (Identity && typeof Identity.getCurrentId === 'function' && Identity.getCurrentId()) || location.href,
-            navGen: currentNavGen,
-        };
+        return { context: contextKey(), navGen: currentNavGen };
     }
 
     function isCurrentSession(session) {
-        try {
-            if (!session) return false;
-            if (session.navGen !== currentNavGen) return false;
-            const currentId = (Identity && typeof Identity.getCurrentId === 'function' && Identity.getCurrentId()) || location.href;
-            return session.convId === currentId;
-        } catch (e) {
-            return false;
-        }
+        return session?.navGen === currentNavGen && session.context === contextKey();
     }
 
     // -------------------------------------------------------------------------
@@ -70,6 +62,7 @@ window.TOC.Virtual = (function () {
     };
     const findScrollContainer = (siteKey) => {
         if (siteKey === 'chatgpt') {
+            if (!canReadChatDom()) return null;
             const sel = SELECTORS.chatgpt;
             const scroll = window.TOC.scroll;
             // NEW UI (2026-10): .thread-scroll-container is the thread scroller
@@ -133,9 +126,6 @@ window.TOC.Virtual = (function () {
         let siteKey = null;
         let lastUuidSet = new Set();
         let lastTextMap = new Map();
-        let activeSession = null;
-        let urlListenerRegistered = false;
-        let lastC6ConvId = null;
 
         function captureTextMap(store) {
             const m = new Map();
@@ -174,8 +164,9 @@ window.TOC.Virtual = (function () {
 
         const scanCurrent = (site, session) => {
             if (session && !isCurrentSession(session)) return 0;
-            const store = StoreManager.getStore();
             const key = site || siteKey || 'chatgpt';
+            if (key === 'chatgpt' && !canReadChatDom()) return 0;
+            const store = StoreManager.getStore();
             const sel = SELECTORS[key] || SELECTORS.chatgpt;
             let found = 0;
 
@@ -530,24 +521,24 @@ window.TOC.Virtual = (function () {
             return found;
         };
 
-        const start = (site, onUpdate, session) => {
+        const start = (site, onUpdate, session = captureSession()) => {
             siteKey = site || 'chatgpt';
+            if (!isCurrentSession(session) || (siteKey === 'chatgpt' && !canReadChatDom())) return;
             onUpdateCallback = onUpdate;
-            activeSession = session || null;
             const store = StoreManager.getStore();
             lastUuidSet = store.getUuidSet();
             lastTextMap = captureTextMap(store);
 
             // Initial scan (session-guarded)
-            if (!activeSession || isCurrentSession(activeSession)) {
-                scanCurrent(siteKey, activeSession);
+            if (isCurrentSession(session)) {
+                scanCurrent(siteKey, session);
                 // Refresh fingerprint after initial scan so upgrades are detected next time
                 try {
                     lastUuidSet = store.getUuidSet();
                     lastTextMap = captureTextMap(store);
                 } catch (e) { /* ignore */ }
             }
-            if (onUpdateCallback && (!activeSession || isCurrentSession(activeSession))) {
+            if (onUpdateCallback && isCurrentSession(session)) {
                 try { onUpdateCallback(); } catch (e) { /* ignore */ }
             }
 
@@ -568,9 +559,9 @@ window.TOC.Virtual = (function () {
 
             const debouncedScan = debounce(() => {
                 RIC(() => {
-                    if (activeSession && !isCurrentSession(activeSession)) return;
-                    scanCurrent(siteKey, activeSession);
-                    guardedFire(activeSession, store);
+                    if (!isCurrentSession(session)) return;
+                    scanCurrent(site, session);
+                    guardedFire(session, store);
                 });
             }, 200);
             debouncedScanFn = debouncedScan;
@@ -587,9 +578,9 @@ window.TOC.Virtual = (function () {
                 clearTimeout(scrollDebounce);
                 scrollDebounce = setTimeout(() => {
                     RIC(() => {
-                        if (activeSession && !isCurrentSession(activeSession)) return;
-                        scanCurrent(siteKey, activeSession);
-                        guardedFire(activeSession, store);
+                        if (!isCurrentSession(session)) return;
+                        scanCurrent(site, session);
+                        guardedFire(session, store);
                     });
                 }, 500);
             };
@@ -601,9 +592,8 @@ window.TOC.Virtual = (function () {
 
             // If we fell back to body, try re-targeting after SPA mount
             if (target === document.body) {
-                const retargetSession = activeSession;
                 setTimeout(() => {
-                    if (retargetSession && !isCurrentSession(retargetSession)) return;
+                    if (!isCurrentSession(session)) return;
                     if (!observer) return;
                     const actual = findScrollContainer(siteKey);
                     if (actual && actual !== document.body) {
@@ -616,20 +606,6 @@ window.TOC.Virtual = (function () {
                         observer._scrollTarget = actual;
                     }
                 }, 2000);
-            }
-
-            // Listen for actual conversation changes once (never per start(), and
-            // never on query-only writes like `?message=` during native jumps).
-            try { lastC6ConvId = (Identity && typeof Identity.getCurrentId === 'function' ? Identity.getCurrentId() : null) || null; } catch (e) { lastC6ConvId = null; }
-            if (!urlListenerRegistered && Identity && typeof Identity.onUrlChange === 'function') {
-                urlListenerRegistered = true;
-                Identity.onUrlChange((newId) => {
-                    if (newId && newId === lastC6ConvId) return;
-                    lastC6ConvId = newId || null;
-                    console.log('[TOC C6] URL changed, resetting observer');
-                    stop();
-                    // Re-init will be handled by main.js router
-                });
             }
         };
 
@@ -655,7 +631,9 @@ window.TOC.Virtual = (function () {
                 if (scrollDebounce) clearTimeout(scrollDebounce);
             } catch (e) { /* ignore */ }
             scrollDebounce = null;
-            activeSession = null;
+            onUpdateCallback = null;
+            lastUuidSet.clear();
+            lastTextMap.clear();
             console.log('[TOC C6] Observer stopped');
         };
 
@@ -756,7 +734,7 @@ window.TOC.Virtual = (function () {
                 return;
             }
             const myGen = ++scanGen;
-            const scanSession = session || null;
+            const scanSession = session || captureSession();
             isScanning = true;
             isPaused = false;
             scanAbort = false;
@@ -1111,8 +1089,9 @@ window.TOC.Virtual = (function () {
 
             } finally {
                 document.removeEventListener('visibilitychange', handleVisibility);
-                // Restore by UUID (Trap 8)
-                if (savedAnchorId) {
+                // Restore by UUID (Trap 8) only in the thread that was scanned.
+                const sameContext = isCurrentSession(scanSession);
+                if (sameContext && savedAnchorId) {
                     const anchorEl = document.querySelector(`[data-turn-key="${savedAnchorId}"]`)
                         || document.querySelector(`[data-turn-id="${savedAnchorId}"]`);
                     if (anchorEl && S) {
@@ -1136,9 +1115,9 @@ window.TOC.Virtual = (function () {
                     } else {
                         container.scrollTo({ top: savedTop, behavior: 'instant' });
                     }
-                } else if (S) {
+                } else if (sameContext && S) {
                     S.setLogical(container, savedTop);
-                } else {
+                } else if (sameContext) {
                     container.scrollTo({ top: savedTop, behavior: 'instant' });
                 }
                 await nextFrame();
@@ -1298,7 +1277,8 @@ window.TOC.Virtual = (function () {
         const S = window.TOC.scroll;
         if (!S || !container || !msg) return false;
         const myToken = ++activeJumpToken;
-        const stillActive = () => myToken === activeJumpToken;
+        const jumpContext = contextKey();
+        const stillActive = () => myToken === activeJumpToken && jumpContext === contextKey();
         const t0 = performance.now();
         // Aborts are logged so a silent "not reachable" can always be told apart
         // from a real search failure.
@@ -1469,7 +1449,7 @@ window.TOC.Virtual = (function () {
                 const start = performance.now();
                 const tick = () => {
                     try {
-                        if (!el.isConnected) { overlay.remove(); return; }
+                        if (jumpContext !== contextKey() || !el.isConnected) { overlay.remove(); return; }
                         const r = el.getBoundingClientRect();
                         // Clamp tall turns (~45k px) near viewport bounds so the
                         // browser doesn't allocate a huge offscreen layer.
@@ -1493,7 +1473,7 @@ window.TOC.Virtual = (function () {
         };
 
         const finish = (el) => {
-            if (!el) return false;
+            if (!el || !stillActive()) return false;
             // Re-resolve the thread container: the native permalink routing can
             // make the page's router remount the scroller, and a stale captured
             // container would scroll a detached node (no-op on screen).
@@ -1539,7 +1519,7 @@ window.TOC.Virtual = (function () {
             const nativeRoute = chatgptApi.conversationRef();
             const stillSameChat = () => {
                 const current = chatgptApi.conversationRef();
-                return current?.kind === 'c' && current.id === nativeRoute?.id;
+                return jumpContext === contextKey() && current?.kind === 'c' && current.id === nativeRoute?.id;
             };
             const nativeDispatch = () => {
                 const u = new URL(location.href);
@@ -1889,6 +1869,8 @@ window.TOC.Virtual = (function () {
         },
         async navigateTo(storeId, siteKey, onProgress) {
             this.lastAbortReason = null;
+            if ((!siteKey || siteKey === 'chatgpt') && !canReadChatDom()) return false;
+            const session = captureSession();
             const store = StoreManager.getStore();
             let msg = store.getById(storeId);
             // Fix: storeId may be fallback "toc-question-N" — try to resolve via promptBarIndex
@@ -2009,6 +1991,7 @@ window.TOC.Virtual = (function () {
                             // Adaptive wait (not fixed 300ms) — poll until target appears
                             const targetSel = msg.messageId ? `[data-message-id="${msg.messageId}"]` : `[data-turn-id="${msg.turnId}"]`;
                             const el = await waitForElement(targetSel, 600);
+                            if (!isCurrentSession(session)) return false;
                             if (el) {
                                 console.log(`[TOC Nav] Target found, scrolling`);
                                 el.scrollIntoView({ behavior: 'instant', block: 'start' });
@@ -2055,6 +2038,7 @@ window.TOC.Virtual = (function () {
                 if (msg.offsetTop !== null && container) {
                     container.scrollTo({ top: msg.offsetTop, behavior: 'instant' });
                     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                    if (!isCurrentSession(session)) return false;
                     // Fine-tune: wait for render, then check if element appeared
                     const el2 = document.querySelector(`[data-message-id="${msg.messageId}"]`);
                     if (el2) el2.scrollIntoView({ behavior: 'instant', block: 'start' });
@@ -2066,7 +2050,7 @@ window.TOC.Virtual = (function () {
         },
         // Legacy: navigate by element (for backward compat)
         navigateToElement(element) {
-            if (!element) return false;
+            if (!element || (chatgptApi.conversationRef() && !canReadChatDom())) return false;
             // Try to find store id from element
             const msgId = element.getAttribute('data-message-id') || element.getAttribute('data-turn-id') || element.id;
             if (msgId) {
@@ -2086,9 +2070,6 @@ window.TOC.Virtual = (function () {
         const TOKEN_TTL_MS = 60_000;
         let auth = null;
         let pageActive = true;
-        // Bootstrap script text can outlive the session it was rendered for.
-        let canUseBootstrap = true;
-
         const isChatGPTConversationPage = () => chatgptApi.conversationRef() !== null;
 
         const clearToken = state => {
@@ -2097,35 +2078,24 @@ window.TOC.Virtual = (function () {
         };
 
         const syncAuthScope = () => {
-            const ref = chatgptApi?.conversationRef();
-            const scope = pageActive && ref?.kind === 'c'
-                ? location.pathname.replace(/\/c\/[^/]+\/?$/, '') : null;
+            const ref = chatgptApi.conversationRef();
+            const scope = pageActive && ref?.kind === 'c' ? contextKey() : null;
             if (auth && auth.scope !== scope) {
-                canUseBootstrap = false;
                 clearToken(auth);
                 auth = null;
             }
             if (!auth && scope !== null) {
-                auth = { scope, token: null, pendingToken: null, pendingAccounts: null, expiryTimer: null };
+                auth = { scope, token: null, identity: null, pendingToken: null, expiryTimer: null };
             }
             return auth;
         };
 
         window.addEventListener?.('pagehide', () => {
             pageActive = false;
-            canUseBootstrap = false;
             syncAuthScope();
+            Identity?.invalidateContext(false);
         });
         window.addEventListener?.('pageshow', () => { pageActive = true; });
-        syncAuthScope();
-
-        const extractToken = () => {
-            for (const script of document.querySelectorAll('script')) {
-                const match = script.textContent.match(/"accessToken":"([^"]+)"/);
-                if (match && chatgptApi.isBearerToken(match[1])) return match[1];
-            }
-            return null;
-        };
 
         const isUsable = token => token?.expiresAt > Date.now();
 
@@ -2145,12 +2115,19 @@ window.TOC.Virtual = (function () {
             return isUsable(token) ? token : null;
         };
 
-        const fetchSessionToken = async () => {
+        const fetchSession = async () => {
             try {
                 const res = await chatgptApi.session();
+                if (res.status === 401 || res.status === 403) return { token: null, identity: null };
                 if (!res.ok) return null;
                 const data = await res.json();
-                return makeToken(data?.accessToken, Date.parse(data?.expires));
+                if (!chatgptApi.isBearerToken(data?.accessToken)) return { token: null, identity: null };
+                const userId = chatgptApi.isAccountId(data.user?.id) ? data.user.id : '';
+                const accountId = chatgptApi.isAccountId(data.account?.id) ? data.account.id : '';
+                return {
+                    token: makeToken(data.accessToken, Date.parse(data.expires)),
+                    identity: { userId, accountId },
+                };
             } catch {
                 console.debug('[TOC C3] Session fetch failed');
                 return null;
@@ -2171,15 +2148,23 @@ window.TOC.Virtual = (function () {
             if (rejected?.refreshStarted) return null;
             if (rejected) rejected.refreshStarted = true;
 
-            if (canUseBootstrap) {
-                canUseBootstrap = false;
-                const token = makeToken(extractToken());
-                if (token) return rememberToken(state, token);
-            }
-
-            state.pendingToken = fetchSessionToken().then(token => {
-                if (syncAuthScope() !== state || !isUsable(token)) return null;
-                return rememberToken(state, token);
+            state.pendingToken = fetchSession().then(session => {
+                if (syncAuthScope() !== state || !session) return null;
+                const { identity, token } = session;
+                if (state.identity && (state.identity.userId !== identity?.userId
+                    || state.identity.accountId !== identity?.accountId)) {
+                    // This request started under the old identity. Publish the
+                    // new credential only to the new scope and discard its work.
+                    Identity.invalidateContext(true);
+                    const next = syncAuthScope();
+                    if (next) {
+                        next.identity = identity;
+                        if (isUsable(token)) rememberToken(next, token);
+                    }
+                    return null;
+                }
+                state.identity = identity;
+                return isUsable(token) ? rememberToken(state, token) : null;
             }).finally(() => { state.pendingToken = null; });
             return state.pendingToken;
         };
@@ -2188,8 +2173,7 @@ window.TOC.Virtual = (function () {
 
         // 404-as-auth (live 2026-11-30): a conversation the account cannot
         // access returns 404 { detail: { code: "conversation_inaccessible" } }
-        // — NOT 401/403. These codes mean a token refresh or a workspace
-        // retry can succeed, unlike a plain missing-conversation 404.
+        // These codes can warrant a token refresh, unlike a plain missing-conversation 404.
         const AUTH_ERROR_CODES = new Set([
             'conversation_inaccessible',
             'account_deactivated',
@@ -2261,21 +2245,19 @@ window.TOC.Virtual = (function () {
          * newest-first chunks; each older page is fetched with `before=<cursor>`
          * and prepended. Returns oldest→newest, or null when unavailable.
          */
-        const fetchPaginatedMessages = async (convId, state, isCurrent, token) => {
+        const fetchPaginatedMessages = async (convId, state, isCurrent, token, refresh) => {
             let all = [];
             let cursor = '';
-            let refreshed = false;
             for (let page = 0; page < MAX_PAGES; page++) {
                 if (!isCurrent()) return null;
                 if (!isUsable(token)) token = await resolveToken(state);
                 const fetchPage = () => fetchAuthorized(state, isCurrent, token,
-                    value => chatgptApi.messages(convId, value, cursor));
+                    value => chatgptApi.messages(convId, value, cursor, state.identity.accountId));
                 let result = await fetchPage();
-                if (result?.rejected && !refreshed) {
-                    refreshed = true;
-                    console.log(`[TOC C3] Pagination auth failure ${result.status}, refreshing token once`);
-                    token = await resolveToken(state, token);
+                if (result?.rejected) {
+                    token = await refresh(token);
                     result = await fetchPage();
+                    if (!result || result.rejected) return null;
                 }
                 if (!isCurrent()) return null;
                 if (!result?.ok) break;
@@ -2312,30 +2294,6 @@ window.TOC.Virtual = (function () {
                     isUserSystemMessage: !!(msg.metadata && msg.metadata.is_user_system_message === true),
                 };
             });
-        };
-
-        // Workspace escalation uses cookies and at most five account IDs.
-        // Coalesce overlapping lookups without retaining IDs between operations.
-        const resolveAccountIds = state => {
-            if (syncAuthScope() !== state) return [];
-            if (!state.pendingAccounts) {
-                state.pendingAccounts = (async () => {
-                    try {
-                        const res = await chatgptApi.accounts();
-                        if (!res.ok) return [];
-                        const { accounts } = await res.json();
-                        if (syncAuthScope() !== state || !accounts || typeof accounts !== 'object') return [];
-                        return Object.entries(accounts)
-                            .map(([key, entry]) => entry?.account?.account_id || key)
-                            .filter(value => typeof value === 'string' && value)
-                            .slice(0, 5);
-                    } catch {
-                        console.debug('[TOC C3] accounts/check failed');
-                        return [];
-                    }
-                })().finally(() => { state.pendingAccounts = null; });
-            }
-            return state.pendingAccounts;
         };
 
         const parseMapping = (mapping, currentNode) => {
@@ -2399,7 +2357,8 @@ window.TOC.Virtual = (function () {
             return chain;
         };
 
-        const fetchConversation = async () => {
+        const fetchConversation = async (session = captureSession()) => {
+            if (!pageActive || !isCurrentSession(session)) return null;
             const ref = chatgptApi.conversationRef();
             if (!ref) return null;
             const { id: convId, kind } = ref;
@@ -2413,54 +2372,37 @@ window.TOC.Virtual = (function () {
                         else console.warn(`[TOC C3] Share fetch failed: ${res && res.status}`);
                     } catch (e) { console.warn('[TOC C3] Share fetch error'); }
                 } else {
-                    // Logged-in conversation: Bearer token required.
-                    // Two endpoint candidates + completeness validation. The
-                    // auth ladder (v1.9.4, ONCE per call, in order):
-                    // classified auth failure → token refresh → workspace
-                    // escalation (ChatGPT-Account-Id). A 404-as-auth
-                    // (`conversation_inaccessible`) previously fell through
-                    // as "candidate failed" and silently skipped to
-                    // pagination. A bounded paginated request stays the last
-                    // resort (mega-chats / partial responses).
-                    // Order matters: the plain endpoint is the one ChatGPT's own UI
-                    // uses and it answered 200 in ~3 s live, while the
-                    // `include_full_conversation=true` variant returned 403 for this
-                    // account — so it is kept only as a secondary candidate.
+                    // Try the plain mapping first, then the full mapping and
+                    // bounded pagination. Every request uses the same workspace.
                     const state = syncAuthScope();
                     if (!state) return null;
-                    const isCurrent = () => syncAuthScope() === state && chatgptApi.conversationRef()?.id === convId;
+                    const isCurrent = () => syncAuthScope() === state && isCurrentSession(session);
                     let token = await resolveToken(state);
                     let refreshed = false;
-                    let escalated = false;
+                    const refresh = async rejected => {
+                        if (refreshed || !isCurrent()) return null;
+                        refreshed = true;
+                        return resolveToken(state, rejected);
+                    };
                     let hadAuthorizedMapping = false;
                     for (const full of [false, true]) {
-                        if (!isCurrent() || !token) break;
+                        if (!isCurrent() || !token) return null;
                         if (!isUsable(token)) token = await resolveToken(state);
-                        const doFetch = accountId => fetchAuthorized(state, isCurrent, token,
-                            value => chatgptApi.conversation(convId, value, full, accountId));
+                        const doFetch = () => fetchAuthorized(state, isCurrent, token,
+                            value => chatgptApi.conversation(convId, value, full, state.identity.accountId));
                         let result = await doFetch();
                         if (result?.rejected && !refreshed) {
-                            refreshed = true;
-                            console.log(`[TOC C3] Auth failure ${result.status}, refreshing token once`);
-                            const fresh = await resolveToken(state, token);
-                            if (fresh) {
-                                token = fresh;
-                                result = await doFetch();
-                            }
+                            const fresh = await refresh(token);
+                            if (!fresh) return null;
+                            token = fresh;
+                            result = await doFetch();
                         }
-                        if (result?.rejected && !escalated && isCurrent()) {
-                            escalated = true;
-                            const accountIds = await resolveAccountIds(state);
-                            for (const accountId of accountIds) {
-                                console.log('[TOC C3] Trying workspace fallback');
-                                result = await doFetch(accountId);
-                                if (!result || result.ok) break;
-                            }
-                        }
+                        if (!isCurrent()) return null;
                         if (!result?.ok) {
-                            // A partial mapping confirms access to this chat, so
-                            // an endpoint-specific denial can still fall back to pagination.
-                            if (escalated && !hadAuthorizedMapping) return null;
+                            // A partial mapping confirms access. An endpoint-
+                            // specific denial on the full mapping can still
+                            // fall back to same-workspace pagination.
+                            if (result?.rejected && (!hadAuthorizedMapping || result.status === 401)) return null;
                             console.warn(`[TOC C3] Candidate failed: ${result?.status}`);
                             continue;
                         }
@@ -2479,7 +2421,7 @@ window.TOC.Virtual = (function () {
                     if (!data) {
                         console.log('[TOC C3] Falling back to paginated messages endpoint');
                         if (!token || !isCurrent()) return null;
-                        const paginated = await fetchPaginatedMessages(convId, state, isCurrent, token);
+                        const paginated = await fetchPaginatedMessages(convId, state, isCurrent, token, refresh);
                         if (paginated && isCurrent()) {
                             paginated.forEach((m, i) => { m.apiIndex = i; });
                             try { paginated.apiTotal = paginated.length; } catch (e) { /* ignore */ }
@@ -2491,7 +2433,7 @@ window.TOC.Virtual = (function () {
                     }
                 }
 
-                if (!data) return null;
+                if (!data || !pageActive || !isCurrentSession(session)) return null;
 
                 // Parse
                 let messages = [];
@@ -2574,34 +2516,16 @@ window.TOC.Virtual = (function () {
             }
         };
 
-        const fetchAndMerge = async (session) => {
-            // Capture conversation ID BEFORE awaiting — never resolve the store
-            // only after an old request completes (would merge Chat A into Chat B).
-            const requestConvId = (session && session.convId) || (Identity && Identity.getCurrentId()) || location.href;
-            const requestSession = session || null;
-            // C3 entry point guard: ChatGPT conversation pages only.
-            if (!isChatGPTConversationPage()) return 0;
-            const messages = await fetchConversation();
-            if (!messages || messages.length === 0) return 0;
-            // Drop stale responses from a previous SPA navigation
-            if (requestSession && !isCurrentSession(requestSession)) {
-                console.log('[TOC C3] Discarding stale response after navigation');
+        const fetchAndMerge = async (session = captureSession(), onUnavailable) => {
+            if (!isChatGPTConversationPage() || !isCurrentSession(session)) return 0;
+            const store = StoreManager.getStore();
+            const messages = await fetchConversation(session);
+            if (!isCurrentSession(session) || StoreManager.getStore() !== store) return 0;
+            if (!messages) {
+                if (chatgptApi.conversationRef()?.kind === 'c') onUnavailable?.();
                 return 0;
             }
-            try {
-                const currentId = (Identity && Identity.getCurrentId()) || location.href;
-                if (requestConvId !== currentId) {
-                    console.log('[TOC C3] Discarding response after conversation change');
-                    return 0;
-                }
-            } catch (e) { return 0; }
-            const store = StoreManager.getStore();
-            try {
-                if (store.conversationId !== requestConvId) {
-                    console.log('[TOC C3] Store mismatch, discarding merge');
-                    return 0;
-                }
-            } catch (e) { return 0; }
+            if (messages.length === 0) return 0;
             // Merge into the existing MessageStore: C3 user messages upgrade C1
             // placeholders by sequential user index (30-char validation), C3
             // assistants are inserted with stable UUIDs. C1 order and C6
@@ -2655,35 +2579,18 @@ window.TOC.Virtual = (function () {
             }
         };
 
-        return { fetchConversation, fetchAndMerge, isChatGPTConversationPage, onRouteChange: () => { syncAuthScope(); } };
+        return { fetchConversation, fetchAndMerge, isChatGPTConversationPage, onContextChange: () => { syncAuthScope(); } };
     })();
 
-    // Invalidate stale async work on SPA navigation and abort in-flight C7.
-    // StoreManager resets the index, and C6 manages its own observer.
-    //
-    // v2.0.0 CRITICAL FIX: this listener MUST be gated on an actual
-    // conversation-id change. It previously fired on EVERY href change —
-    // including the query-only `?message=` write our own native permalink
-    // jump makes — and `activeJumpToken++` then killed the in-flight jump
-    // ~0.5 s after dispatch (the "Message not in view" toast while ChatGPT's
-    // router still completed the deep-link). Same gate as main.js: a null id
-    // (home / non-chat URL) always passes, and the initial id is read NOW so
-    // the first query-only write after page load is also gated.
-    try {
-        let lastNavGenId = null;
-        try { lastNavGenId = Identity.getCurrentId() || null; } catch (e) { /* ignore */ }
-        Identity.onUrlChange((newId) => {
-            // Auth scope can change while the conversation ID stays the same.
-            C3.onRouteChange();
-            if (newId && newId === lastNavGenId) return;
-            lastNavGenId = newId;
-            currentNavGen++;
-            // Cancel any in-flight navigation: a 12 s jump must never keep scrolling
-            // (or flash a highlight) in the PREVIOUS conversation's thread.
-            activeJumpToken++;
-            try { C7.abort(); } catch (e) { /* ignore */ }
-        });
-    } catch (e) { /* ignore */ }
+    // Route paths and observed identity changes invalidate every reader.
+    // Permalink query changes preserve the current route context.
+    Identity?.onContextChange(() => {
+        C3.onContextChange();
+        currentNavGen++;
+        activeJumpToken++;
+        C6.stop();
+        C7.abort();
+    });
 
     // -------------------------------------------------------------------------
     // Public API
@@ -2697,12 +2604,10 @@ window.TOC.Virtual = (function () {
         isVirtualized,
         waitForElement,
         // Start DOM indexing and schedule the ChatGPT API merge.
-        async init(siteKey, onUpdate) {
-            const session = {
-                convId: (Identity && Identity.getCurrentId()) || location.href,
-                navGen: ++currentNavGen,
-            };
-            console.log(`[TOC Virtual] Init for ${siteKey} (gen ${session.navGen}, conv ${session.convId})`);
+        async init(siteKey, onUpdate, onUnavailable) {
+            currentNavGen++;
+            const session = captureSession();
+            console.log(`[TOC Virtual] Init for ${siteKey} (gen ${session.navGen})`);
             const guardedUpdate = () => {
                 if (!isCurrentSession(session)) return;
                 try {
@@ -2719,7 +2624,7 @@ window.TOC.Virtual = (function () {
                 setTimeout(async () => {
                     try {
                         if (!isCurrentSession(session)) return;
-                        const count = await C3.fetchAndMerge(session);
+                        const count = await C3.fetchAndMerge(session, onUnavailable);
                         if (count > 0) guardedUpdate();
                     } catch (e) { /* ignore */ }
                 }, 1000);

@@ -249,6 +249,7 @@ const SITES = {
                     }
                 }
             } catch (e) { /* fallback to DOM */ }
+            if (!window.TOC.ConversationIdentity.canReadChatDom()) return [];
 
             // NEW UI (2026-10): turns are [data-turn-key] wrappers and the user
             // bubble is [data-user-message-bubble]; data-testid conversation-turn
@@ -302,10 +303,10 @@ const SITES = {
             return queries;
         },
 
-        setupMonitor: function (onUpdate) {
+        setupMonitor: function (onUpdate, onUnavailable) {
             // Use DOM and API indexing for ChatGPT.
             if (window.TOC && window.TOC.Virtual) {
-                return window.TOC.Virtual.init('chatgpt', onUpdate);
+                return window.TOC.Virtual.init('chatgpt', onUpdate, onUnavailable);
             } else {
                 TOC_PERF.createSharedMonitor(this, onUpdate);
                 return Promise.resolve();
@@ -831,23 +832,9 @@ if (!firefoxBuild) Object.assign(SITES, {
             // Chat switching: re-init Virtual on URL change
             // Restart DOM and API indexing for the new chat.
             if (window.TOC.ConversationIdentity) {
-                // v1.9.4: gate on an ACTUAL conversation-id change. The
-                // callback previously fired on every href change — including
-                // the query-only writes our native permalink routing makes
-                // (?message=…) — tearing down Virtual mid-jump
-                // (destroy() invalidates the nav generation) and pointlessly
-                // rebuilding the TOC on other query-param changes. A null id
-                // (home / non-chat URL) always passes, so a
-                // chat → home → same chat round-trip still re-initializes.
-                // lastRoutedConvId is seeded with the CURRENT id so the FIRST
-                // query-only write after page load is gated too (starting at
-                // null would let it tear the panel down mid-jump).
-                let lastRoutedConvId = null;
-                try { lastRoutedConvId = window.TOC.ConversationIdentity.getCurrentId() || null; } catch (e) { /* ignore */ }
-                window.TOC.ConversationIdentity.onUrlChange((newId, newUrl) => {
-                    if (newId && newId === lastRoutedConvId) return;
-                    lastRoutedConvId = newId;
-                    console.log(`[TOC Router] URL changed to ${newUrl}, re-initializing`);
+                const identity = window.TOC.ConversationIdentity;
+                identity.onContextChange(() => {
+                    const context = identity.getContextKey();
                     // Drop the previous chat's rows IMMEDIATELY. Re-init below
                     // repopulates from the DOM and API, but
                     // without this the panel keeps showing chat A's items while
@@ -860,16 +847,30 @@ if (!firefoxBuild) Object.assign(SITES, {
                             ui.searchManager.setListItems([]);
                         }
                         const countEl = tocEl && tocEl.querySelector(".toc-count");
-                        if (countEl) countEl.textContent = "";
+                        if (countEl) {
+                            countEl.textContent = "";
+                            countEl.classList.remove('scan-incomplete');
+                            countEl.title = "";
+                        }
+                        const scanBtn = tocEl?.querySelector('#toc-scan-btn');
+                        if (scanBtn) {
+                            scanBtn.classList.remove('scanning');
+                            scanBtn.title = 'Scan full chat';
+                        }
                         if (ui && typeof ui.clearUnseen === "function") {
                             ui.clearUnseen();
                         }
                     } catch (e) { /* never block re-init */ }
+                    if (activeAdapter.platformKey === 'chatgpt' && !identity.canReadChatDom()) {
+                        ui.showOutlineUnavailable();
+                    }
                     // Reset store already done by StoreManager, now re-init Virtual
                     setTimeout(() => {
+                        if (context !== identity.getContextKey()) return;
                         window.TOC.Virtual.destroy();
                         let reinitDone = false;
-                        const p = window.TOC.Virtual.init(activeAdapter.platformKey, () => ui.createTOC(true));
+                        const p = window.TOC.Virtual.init(activeAdapter.platformKey, () => ui.createTOC(true),
+                            () => ui.showOutlineUnavailable());
                         if (p && typeof p.then === 'function') {
                             p.then(() => { reinitDone = true; }).catch((e) => { reinitDone = true; console.debug('[TOC Router] re-init failed', e); });
                         } else {
@@ -879,7 +880,7 @@ if (!firefoxBuild) Object.assign(SITES, {
                         // fallback, gated on monitor restart).
                         // C6 is the synchronous source; C3 arrives in the background.
                         setTimeout(() => {
-                            if (!reinitDone) return;
+                            if (!reinitDone || context !== identity.getContextKey()) return;
                             const store = window.TOC.StoreManager.getStore();
                             if (store.size() === 0) {
                                 let s = null;
