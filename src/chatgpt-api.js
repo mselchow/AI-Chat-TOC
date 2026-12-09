@@ -76,29 +76,34 @@
     const acceptsJSON = { Accept: 'application/json' };
     const isBearerToken = value => typeof value === 'string' && /^[a-z0-9._~+\/-]+=*$/i.test(value)
         && !/\s/.test(value);
+    const isAccountId = value => typeof value === 'string' && value.length > 0 && value.length <= 128
+        && !/[^a-z0-9_-]/i.test(value);
     const shortTimeout = 10000;
     const conversationTimeout = 30000;
 
-    function conversation(id, token, full = false, accountId = '') {
-        if (!isId(id) || !isBearerToken(token) || typeof full !== 'boolean'
-            || typeof accountId !== 'string' || /[^a-z0-9_-]/i.test(accountId) || accountId.length > 128) {
-            return failed();
-        }
+    function bearerHeaders(token, accountId) {
+        if (!isBearerToken(token) || (accountId !== '' && !isAccountId(accountId))) return null;
         const headers = { ...acceptsJSON, Authorization: `Bearer ${token}` };
         if (accountId) headers['ChatGPT-Account-Id'] = accountId;
+        return headers;
+    }
+
+    function conversation(id, token, full = false, accountId = '') {
+        const headers = bearerHeaders(token, accountId);
+        if (!headers || !isId(id) || typeof full !== 'boolean') return failed();
         const query = full ? '?include_full_conversation=true' : '';
         return request(`/backend-api/conversation/${id}${query}`, headers, conversationTimeout, 'no-store');
     }
 
-    function messages(id, token, cursor = '') {
-        if (!isId(id) || !isBearerToken(token) || typeof cursor !== 'string'
+    function messages(id, token, cursor = '', accountId = '') {
+        const headers = bearerHeaders(token, accountId);
+        if (!headers || !isId(id) || typeof cursor !== 'string'
             || /[^a-z0-9._~+/=-]/i.test(cursor) || cursor.length > 1024) {
             return failed();
         }
         const query = new URLSearchParams({ num_turns: '100', include_has_versions: 'true' });
         if (cursor) query.set('before', cursor);
-        return request(`/backend-api/conversations/${id}/messages?${query}`,
-            { ...acceptsJSON, Authorization: `Bearer ${token}` }, conversationTimeout, 'no-store');
+        return request(`/backend-api/conversations/${id}/messages?${query}`, headers, conversationTimeout, 'no-store');
     }
 
     window.TOC = window.TOC || {};
@@ -106,8 +111,8 @@
         conversationRef,
         isId,
         isBearerToken,
+        isAccountId,
         session: () => request('/api/auth/session', {}, shortTimeout, 'no-store'),
-        accounts: () => request('/backend-api/accounts/check/v4-2023-04-27', acceptsJSON, shortTimeout, 'no-store'),
         share: id => isId(id) ? request(`/backend-api/share/${id}`, acceptsJSON, shortTimeout) : failed(),
         conversation,
         messages,

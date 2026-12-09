@@ -872,7 +872,7 @@ window.TOC.UI = class UI {
         if (this._started) return;
         this._started = true;
         try {
-            const maybePromise = this.config.setupMonitor(() => this.createTOC());
+            const maybePromise = this.config.setupMonitor(() => this.createTOC(), () => this.showOutlineUnavailable());
             if (maybePromise && typeof maybePromise.then === 'function') {
                 await maybePromise;
             }
@@ -1267,14 +1267,8 @@ window.TOC.UI = class UI {
 
         // Session guard: a render started for Chat A must never replace Chat B's
         // TOC if navigation happens during the async settings load below.
-        let renderUrl = null;
-        let renderConv = null;
-        try {
-            renderUrl = location.href;
-            renderConv = (window.TOC && window.TOC.ConversationIdentity && typeof window.TOC.ConversationIdentity.getCurrentId === 'function')
-                ? window.TOC.ConversationIdentity.getCurrentId()
-                : null;
-        } catch (e) { /* ignore */ }
+        const virtual = window.TOC.Virtual;
+        const renderSession = virtual?._captureSession();
 
         const questions = this.config.getQueries();
         if (questions.length === 0) {
@@ -1444,12 +1438,7 @@ window.TOC.UI = class UI {
         this.themeManager.loadSettings().then(() => {
             // Abort stale renders from a previous conversation (Chat A must not
             // replace Chat B's TOC after an SPA navigation during the await).
-            try {
-                if (renderUrl !== null && location.href !== renderUrl) return;
-                if (window.TOC && window.TOC.ConversationIdentity && typeof window.TOC.ConversationIdentity.getCurrentId === 'function') {
-                    if (window.TOC.ConversationIdentity.getCurrentId() !== renderConv) return;
-                }
-            } catch (e) { /* ignore */ }
+            if (renderSession && !virtual._isCurrentSession(renderSession)) return;
             this._lastShowAnswers = !!(this.themeManager && this.themeManager.settings && this.themeManager.settings.showAnswers);
             const tocContainer = this.buildTOCStructure(questions);
             this.themeManager.applyTheme(tocContainer, this.config.platformKey);
@@ -1638,6 +1627,13 @@ window.TOC.UI = class UI {
 
     /** Shared row-click navigator (questions + answers) with live footer progress. */
     async _navigateRow(activeItem, storeId, fallbackId, tocList) {
+        const identity = window.TOC.ConversationIdentity;
+        if (this.config.platformKey === 'chatgpt' && !identity.canReadChatDom()) {
+            this.showOutlineUnavailable();
+            return;
+        }
+        const context = identity.getContextKey();
+        const sameContext = () => context === identity.getContextKey();
         if (activeItem && activeItem.classList.contains("toc-navigating")) {
             if (window.TOC && window.TOC.Virtual && window.TOC.Virtual.Navigator && typeof window.TOC.Virtual.Navigator.cancelJump === "function") {
                 window.TOC.Virtual.Navigator.cancelJump();
@@ -1667,7 +1663,7 @@ window.TOC.UI = class UI {
         }
         let wroteProgress = false;
         const onProgress = (info) => {
-            if (this._navSessionId !== navSession || isScanningNow()) return;
+            if (!sameContext() || this._navSessionId !== navSession || isScanningNow()) return;
             if (!info || !info.text) return;
             const c = liveCountEl();
             if (c) {
@@ -1687,6 +1683,7 @@ window.TOC.UI = class UI {
 
             if (storeId && window.TOC && window.TOC.Virtual) {
                 let ok = await window.TOC.Virtual.Navigator.navigateTo(storeId, this.config.platformKey, onProgress);
+                if (!sameContext()) return;
                 if (!ok && fallbackId) {
                     const targetElement = document.getElementById(fallbackId);
                     if (targetElement) {
@@ -1711,7 +1708,7 @@ window.TOC.UI = class UI {
             if (activeItem) activeItem.classList.remove("toc-navigating");
             if (this._navSessionId === navSession) {
                 this.isNavigating = false;
-                if (wroteProgress && !isScanningNow()) {
+                if (sameContext() && wroteProgress && !isScanningNow()) {
                     if (this.searchManager && this.searchManager.searchInput && this.searchManager.searchInput.value) {
                         this.searchManager.updateSearchResults();
                     } else {
@@ -1893,6 +1890,14 @@ window.TOC.UI = class UI {
             document.body.removeChild(textarea);
             this.showToast(message);
         });
+    }
+
+    showOutlineUnavailable() {
+        if (!window.TOC.ConversationIdentity.canReadChatDom()) {
+            this.showToast('ChatGPT context changed. Reload this chat to restore outline navigation.');
+        } else {
+            this.showToast('Full outline unavailable in this ChatGPT workspace. Mounted messages can still be indexed.');
+        }
     }
 
     showToast(message) {
@@ -2164,6 +2169,13 @@ window.TOC.UI = class UI {
             return;
         }
 
+        if (this.config.platformKey === 'chatgpt' && !window.TOC.ConversationIdentity.canReadChatDom()) {
+            this.showOutlineUnavailable();
+            return;
+        }
+        const virtual = window.TOC.Virtual;
+        const scanSession = virtual._captureSession();
+
         // v2.0.0: the scan scrolls the chat, which can trigger TOC rebuilds —
         // captured element references go STALE mid-scan (progress writes land
         // on a detached node, the live button keeps its pulsing class). All
@@ -2220,6 +2232,7 @@ window.TOC.UI = class UI {
             return null;
         })();
         const updateProgress = (info) => {
+            if (!virtual._isCurrentSession(scanSession)) return;
             const countEl = liveCountEl();
             if (!countEl) return;
             if (info.paused) {
@@ -2234,11 +2247,8 @@ window.TOC.UI = class UI {
             }
         };
         try {
-            let scanSession = null;
-            try {
-                if (window.TOC.Virtual._captureSession) scanSession = window.TOC.Virtual._captureSession();
-            } catch (e) { /* ignore */ }
-            await window.TOC.Virtual.C7.scan(this.config.platformKey, updateProgress, (found) => {
+            await virtual.C7.scan(this.config.platformKey, updateProgress, (found) => {
+                if (!virtual._isCurrentSession(scanSession)) return;
                 const b = liveBtn();
                 b.classList.remove('scanning');
                 b.title = originalTitle;
@@ -2269,6 +2279,7 @@ window.TOC.UI = class UI {
             }, scanSession);
         } catch (e) {
             console.warn('[TOC] Scan failed', e);
+            if (!virtual._isCurrentSession(scanSession)) return;
             const b = liveBtn();
             b.classList.remove('scanning');
             b.title = originalTitle;
