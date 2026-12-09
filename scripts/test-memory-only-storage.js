@@ -206,7 +206,7 @@ test('API-derived prompts and answers are searchable and navigable without stora
         clearTimeout,
         setTimeout: (fn, delay) => {
             if (delay === 1000) mergeFromApi = fn;
-            else return setTimeout(fn, delay);
+            else return setTimeout(fn, delay).unref();
         },
         MutationObserver: class {
             observe() {}
