@@ -168,7 +168,7 @@ window.TOC.dom = {
     /** The active conversation's id (URL-derived, never stale). */
     convId() {
         try {
-            return (window.TOC.ConversationIdentity && window.TOC.ConversationIdentity.getCurrentId()) || null;
+            return window.TOC.ConversationIdentity.extractConversationId();
         } catch (e) {
             return null;
         }
@@ -194,6 +194,7 @@ window.TOC.dom = {
      * OLD one. Resolve by conversation id first, then visibility, then newest.
      */
     threadContainer() {
+        if (!window.TOC.ConversationIdentity.canReadChatDom()) return null;
         const sel = window.TOC.SELECTORS.chatgpt;
         try {
             const all = Array.from(document.querySelectorAll(sel.scrollContainerNew));
@@ -218,6 +219,7 @@ window.TOC.dom = {
      * how the outgoing chat's turns used to get merged into the new TOC.
      */
     activeTurns() {
+        if (!window.TOC.ConversationIdentity.canReadChatDom()) return [];
         const sel = window.TOC.SELECTORS.chatgpt;
         try {
             const root = this.threadContainer() || document;
@@ -245,17 +247,20 @@ window.TOC.dom = {
 window.TOC.ConversationIdentity = (function () {
     let currentConvId = null;
     let currentUrl = location.href;
-    let urlChangeCallbacks = [];
+    let contextChangeCallbacks = [];
     let headObserver = null; // watches <head> for SPA route swaps (cross-world)
     let historyPatched = false;
+    let contextRevision = 0;
+    let blockedDomId = null;
 
     function extractConversationId(url) {
         url = url || location.href;
         // /c/{id} or /share/{id}
         try {
-            let m = url.match(/\/c\/([a-f0-9-]+)/);
+            const path = new URL(url).pathname;
+            let m = path.match(/\/c\/([a-f0-9-]+)/);
             if (m) return m[1];
-            m = url.match(/\/share\/([a-f0-9-]+)/);
+            m = path.match(/\/share\/([a-f0-9-]+)/);
             if (m) return m[1];
         } catch (e) { /* fall through to null */ }
         // No id in the URL (brand-new chat, /gpts, settings, …) → return null and
@@ -289,13 +294,40 @@ window.TOC.ConversationIdentity = (function () {
         return currentUrl;
     }
 
-    function onUrlChange(callback) {
-        if (typeof callback === 'function') urlChangeCallbacks.push(callback);
+    function conversationPath(url) {
+        return new URL(url).pathname.replace(/\/$/, '');
     }
 
-    function emitUrlChange(newUrl, newId) {
-        urlChangeCallbacks.forEach(cb => {
-            try { cb(newId, newUrl); } catch (e) { console.debug('[TOC Identity] callback error', e); }
+    function contextRoute(url) {
+        return extractConversationId(url) ? conversationPath(url) : url;
+    }
+
+    function getContextKey() {
+        return `${contextRevision}:${contextRoute(location.href)}`;
+    }
+
+    // The DOM identifies turns by chat ID only. A same-ID context switch can
+    // leave the previous thread mounted without any way to identify its owner.
+    function canReadChatDom() {
+        const href = location.href;
+        const id = extractConversationId(href);
+        return !id || (id !== blockedDomId && (id !== currentConvId
+            || conversationPath(href) === conversationPath(currentUrl)));
+    }
+
+    function invalidateContext(blockDom) {
+        if (blockDom) blockedDomId = extractConversationId(location.href);
+        contextRevision++;
+        emitContextChange();
+    }
+
+    function onContextChange(callback) {
+        if (typeof callback === 'function') contextChangeCallbacks.push(callback);
+    }
+
+    function emitContextChange() {
+        contextChangeCallbacks.forEach(cb => {
+            try { cb(); } catch (e) { console.debug('[TOC Identity] callback error', e); }
         });
     }
 
@@ -304,12 +336,19 @@ window.TOC.ConversationIdentity = (function () {
         const newId = extractConversationId(newUrl);
         if (newUrl !== currentUrl || newId !== currentConvId) {
             const oldId = currentConvId;
+            if (newId && newId === oldId && conversationPath(newUrl) !== conversationPath(currentUrl)) {
+                blockedDomId = newId;
+            } else if (newId && newId !== blockedDomId) {
+                blockedDomId = null;
+            }
+            const changedContext = contextRoute(newUrl) !== contextRoute(currentUrl);
+            if (changedContext) contextRevision++;
             currentUrl = newUrl;
             currentConvId = newId;
             if (oldId !== newId) {
                 console.log(`[TOC Identity] Conversation changed: ${oldId} -> ${newId} (${newUrl})`);
             }
-            emitUrlChange(newUrl, newId);
+            if (changedContext) emitContextChange();
         }
     }
 
@@ -380,7 +419,10 @@ window.TOC.ConversationIdentity = (function () {
         isLoggedIn,
         getCurrentId,
         getCurrentUrl,
-        onUrlChange,
+        getContextKey,
+        canReadChatDom,
+        invalidateContext,
+        onContextChange,
         checkAndEmit,
         installHistoryHooks,
     };
@@ -948,14 +990,16 @@ window.TOC.MessageStore = class MessageStore {
 // Singleton in-memory index for the active conversation
 window.TOC.StoreManager = (function () {
     let currentStore = null;
-    let currentConvId = null;
+    let currentContext = null;
+    const identity = window.TOC.ConversationIdentity;
 
     function getStore() {
-        const convId = window.TOC.ConversationIdentity.getCurrentId() || location.href;
-        if (!currentStore || currentConvId !== convId) {
+        const context = identity.getContextKey();
+        if (!currentStore || currentContext !== context) {
             if (currentStore) currentStore.reset();
+            const convId = identity.extractConversationId() || location.href;
             currentStore = new window.TOC.MessageStore(convId);
-            currentConvId = convId;
+            currentContext = context;
             console.log(`[TOC StoreManager] New store for ${convId}`);
         }
         return currentStore;
@@ -964,11 +1008,11 @@ window.TOC.StoreManager = (function () {
     function resetStore() {
         if (currentStore) currentStore.reset();
         currentStore = null;
-        currentConvId = null;
+        currentContext = null;
     }
 
-    window.TOC.ConversationIdentity.onUrlChange((newId) => {
-        if (newId !== currentConvId) resetStore();
+    identity.onContextChange(() => {
+        if (identity.getContextKey() !== currentContext) resetStore();
     });
 
     return { getStore, resetStore };

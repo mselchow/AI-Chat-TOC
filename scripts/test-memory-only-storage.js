@@ -170,7 +170,7 @@ async function checkCleanup(getKeys) {
     assert.deepEqual([...page], [['unrelated', 'keep']]);
 }
 
-test('API-derived prompts and answers are searchable and navigable without storage access', async () => {
+test('API indexing, context switches and mounted-message fallback work without storage access', async () => {
     const { context, page, reads, writes } = load({ [legacyKey]: chat });
     const turn = { getBoundingClientRect: () => ({ top: 380, height: 40 }) };
     const thread = {
@@ -196,6 +196,7 @@ test('API-derived prompts and answers are searchable and navigable without stora
     const url = `https://chatgpt.com/c/${conversationId}`;
     let pollLocation;
     let mergeFromApi;
+    let denyApi = false;
     Object.assign(context, {
         location: new URL(url),
         URL, URLSearchParams, AbortController,
@@ -217,12 +218,15 @@ test('API-derived prompts and answers are searchable and navigable without stora
             querySelector: selector => selector === '[data-turn-key]' ? turn : null,
             querySelectorAll: selector => {
                 if (selector === '.thread-scroll-container') return [thread];
-                if (selector === 'script') return [{ textContent: JSON.stringify({ accessToken: chat.accessToken }) }];
                 return [];
             },
             getElementById: () => null,
         },
         fetch: async (requestUrl, options) => {
+            if (requestUrl === 'https://chatgpt.com/api/auth/session') {
+                return { url: requestUrl, ok: true, status: 200, json: async () => ({ accessToken: chat.accessToken }) };
+            }
+            if (denyApi) return { url: requestUrl, ok: false, status: 403, json: async () => ({}) };
             assert.equal(requestUrl, `https://chatgpt.com/backend-api/conversation/${conversationId}`);
             assert.equal(options.headers.Authorization, `Bearer ${chat.accessToken}`);
             return { url: requestUrl, ok: true, status: 200, json: async () => ({ mapping, current_node: 'answer' }) };
@@ -261,10 +265,29 @@ test('API-derived prompts and answers are searchable and navigable without stora
     context.location = new URL(url + '?unrelated=1');
     pollLocation();
     assert.equal(StoreManager.getStore(), store);
+    context.location = new URL(`https://chatgpt.com/w/synthetic-workspace/c/${conversationId}`);
+    pollLocation();
+    assert.equal(StoreManager.getStore().size(), 0);
+    assert.equal(Virtual.C6.scanCurrent('chatgpt'), 0);
+    assert.equal(await Virtual.Navigator.navigateTo(row._storeId, 'chatgpt'), false);
     context.location = new URL('https://chatgpt.com/c/00000000-0000-4000-8000-000000000002');
     pollLocation();
     assert.equal(StoreManager.getStore().size(), 0);
     assert.equal(store.size(), 0);
+
+    // A denied API request in the current context leaves mounted prompts usable.
+    denyApi = true;
+    turn.getAttribute = name => name === 'data-turn-key' ? chat.messageId : null;
+    turn.querySelector = selector => selector === '[data-user-message-bubble]' ? { textContent: 'Mounted prompt' } : null;
+    thread.querySelectorAll = selector => selector === '[data-turn-key]' ? [turn] : [];
+    let unavailable = false;
+    await Virtual.init('chatgpt', () => {}, () => { unavailable = true; });
+    await mergeFromApi();
+    assert.equal(unavailable, true);
+    assert.equal(StoreManager.getStore().apiTotal, null);
+    const [mounted] = StoreManager.getStore().toLegacyQueries();
+    assert.equal(mounted.text, 'Mounted prompt');
+    assert.equal(await Virtual.Navigator.navigateTo(mounted._storeId, 'chatgpt'), true);
     assert.deepEqual(reads, []);
     assert.deepEqual(writes, []);
     assert.equal(page.size, 0);
