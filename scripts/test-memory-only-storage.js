@@ -250,12 +250,9 @@ test('API indexing, context switches and mounted-message fallback work without s
     assert.equal(row.text, chat.text);
     assert.equal(row.answer, chat.answerText);
     const searchInput = { value: 'answer', addEventListener() {} };
-    const search = new SearchManager(searchInput, { addEventListener() {} });
-    const item = {
-        style: {},
-        querySelector: () => ({ textContent: row.text }),
-        getAttribute: () => row.answer,
-    };
+    const item = { style: {} };
+    const rowData = new Map([[item, { text: row.text, answer: row.answer }]]);
+    const search = new SearchManager(searchInput, { addEventListener() {} }, el => rowData.get(el) || null);
     search.setListItems([item]);
     search.updateSearchResults();
     assert.equal(item.style.display, '');

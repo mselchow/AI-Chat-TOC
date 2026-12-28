@@ -753,30 +753,10 @@ if (!firefoxBuild) Object.assign(SITES, {
                 const identity = window.TOC.ConversationIdentity;
                 identity.onContextChange(() => {
                     const context = identity.getContextKey();
-                    // Drop the previous chat's rows IMMEDIATELY. Re-init below
-                    // repopulates from the DOM and API, but
-                    // without this the panel keeps showing chat A's items while
-                    // chat B mounts — and keeps them forever if chat B is empty.
+                    // Drop the previous chat's rows and in-memory row registry IMMEDIATELY.
                     try {
-                        const tocEl = document.getElementById(window.TOC.CONSTANTS.IDS.TOC_CONTAINER);
-                        const list = tocEl && tocEl.querySelector("ul");
-                        if (list) list.replaceChildren();
-                        if (ui && ui.searchManager && typeof ui.searchManager.setListItems === "function") {
-                            ui.searchManager.setListItems([]);
-                        }
-                        const countEl = tocEl && tocEl.querySelector(".toc-count");
-                        if (countEl) {
-                            countEl.textContent = "";
-                            countEl.classList.remove('scan-incomplete');
-                            countEl.title = "";
-                        }
-                        const scanBtn = tocEl?.querySelector('#toc-scan-btn');
-                        if (scanBtn) {
-                            scanBtn.classList.remove('scanning');
-                            scanBtn.title = 'Scan full chat';
-                        }
-                        if (ui && typeof ui.clearUnseen === "function") {
-                            ui.clearUnseen();
+                        if (ui && typeof ui.clearRenderedRows === "function") {
+                            ui.clearRenderedRows();
                         }
                     } catch (e) { /* never block re-init */ }
                     if (activeAdapter.platformKey === 'chatgpt' && !identity.canReadChatDom()) {

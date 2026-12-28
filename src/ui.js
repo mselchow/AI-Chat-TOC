@@ -729,14 +729,24 @@ window.TOC.ResizeManager = class ResizeManager {
     }
 };
 
+const QUESTION_PREVIEW_MAX = 180;
+const ANSWER_PREVIEW_MAX = 200;
+
+function formatDomPreview(text, maxLen) {
+    const normalized = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+    if (normalized.length <= maxLen) return normalized;
+    return normalized.slice(0, maxLen) + "\u2026";
+}
+
 // =============================================================================
 // SearchManager - Handles search functionality
 // =============================================================================
 
 window.TOC.SearchManager = class SearchManager {
-    constructor(searchInput, searchClear) {
+    constructor(searchInput, searchClear, getRowText = null) {
         this.searchInput = searchInput;
         this.searchClear = searchClear;
+        this.getRowText = typeof getRowText === "function" ? getRowText : null;
         this.allListItems = [];
 
         this.init();
@@ -774,8 +784,13 @@ window.TOC.SearchManager = class SearchManager {
         let matchCount = 0;
 
         this.allListItems.forEach((item) => {
-            const text = item.querySelector("a").textContent.toLowerCase();
-            const answer = (item.getAttribute("data-answer") || "").toLowerCase();
+            const entry = this.getRowText ? this.getRowText(item) : null;
+            const text = entry
+                ? String(entry.text || "").toLowerCase()
+                : (item.querySelector("a")?.textContent || "").toLowerCase();
+            const answer = entry
+                ? String(entry.answer || "").toLowerCase()
+                : "";
             const shouldShow = searchTerm === "" || text.includes(searchTerm) || answer.includes(searchTerm);
             item.style.display = shouldShow ? "" : "none";
             if (shouldShow) matchCount++;
@@ -846,6 +861,9 @@ window.TOC.UI = class UI {
         this._navTimer = null;
         this._navSessionId = 0;
         this._started = false;
+        this._rowRegistry = new Map();
+        this._rowViewGen = 0;
+        this._rowSeq = 0;
 
         window.TOC.uiInstance = this;
 
@@ -1258,7 +1276,40 @@ window.TOC.UI = class UI {
         } catch (e) { /* ignore */ }
     }
 
+    _resetRowRegistry() {
+        this._rowViewGen = (this._rowViewGen || 0) + 1;
+        this._rowSeq = 0;
+        if (this._rowRegistry && typeof this._rowRegistry.clear === "function") {
+            this._rowRegistry.clear();
+        } else {
+            this._rowRegistry = new Map();
+        }
+    }
+
+    _registerRow(li, entry) {
+        if (!li) return null;
+        if (!this._rowRegistry) {
+            this._rowRegistry = new Map();
+            this._rowViewGen = 1;
+            this._rowSeq = 0;
+        }
+        let rowKey = li.getAttribute("data-toc-row");
+        if (!rowKey || !this._rowRegistry.has(rowKey)) {
+            rowKey = `r-${this._rowViewGen}-${++this._rowSeq}`;
+            li.setAttribute("data-toc-row", rowKey);
+        }
+        this._rowRegistry.set(rowKey, entry);
+        return rowKey;
+    }
+
+    _getRowEntry(li) {
+        if (!li || !this._rowRegistry) return null;
+        const rowKey = li.getAttribute("data-toc-row");
+        return rowKey ? (this._rowRegistry.get(rowKey) || null) : null;
+    }
+
     clearRenderedRows() {
+        this._resetRowRegistry();
         this.clearHostAnchors();
         try {
             const tocEl = document.getElementById(window.TOC.CONSTANTS.IDS.TOC_CONTAINER);
@@ -1314,6 +1365,7 @@ window.TOC.UI = class UI {
             const isScanningNow = !!(virtual && virtual.C7 && virtual.C7.isScanning && virtual.C7.isScanning());
             if (stale && stale.parentNode && !isScanningNow) {
                 stale.parentNode.removeChild(stale);
+                this._resetRowRegistry();
                 this.clearHostAnchors();
             }
             return;
@@ -1330,18 +1382,34 @@ window.TOC.UI = class UI {
                 const showAnswersChanged = this._lastShowAnswers !== undefined && this._lastShowAnswers !== showAnswers;
                 this._lastShowAnswers = showAnswers;
 
-                const currentLis = Array.from(tocList.children);
+                const currentLis = Array.from(tocList.children).filter(li => !li.classList?.contains("toc-empty-search"));
                 const currentLinks = currentLis.map((li) => li.querySelector(".toc-question-row a"));
 
-                // Check if rendered questions are identical to avoid unnecessary DOM work
+                const rowMeta = (q, i) => {
+                    const qText = typeof q === "string" ? q : (q.text || "");
+                    const answerText = (typeof q !== "string" && q.answer) ? q.answer : "";
+                    const questionId = `toc-question-${i}`;
+                    const answerId = `toc-answer-${i}`;
+                    const storeId = (typeof q !== "string" && (q._storeId || q.id))
+                        || (typeof q !== "string" && q.promptBarIndex !== undefined && q.promptBarIndex !== null ? `c1-${q.promptBarIndex}` : questionId);
+                    const answerElement = (typeof q !== "string" && q.answerElement) ? q.answerElement : null;
+                    const answerStoreId = (typeof q !== "string" && q._answerId) || answerId;
+                    const answerFallbackId = answerElement ? answerId : questionId;
+                    return { storeId, answerStoreId, fallbackId: questionId, answerFallbackId, text: qText, answer: answerText };
+                };
+
+                // Check if rendered questions and answers are identical using in-memory registry
                 const isSame = !showAnswersChanged &&
-                    currentLinks.length === questions.length &&
-                    currentLinks.every((a, i) => {
-                        if (!a) return false;
-                        const q = questions[i];
-                        const qText = typeof q === "string" ? q : q.text;
-                        const storeId = q._storeId || q.id || (q.promptBarIndex !== undefined && q.promptBarIndex !== null ? `c1-${q.promptBarIndex}` : `toc-question-${i}`);
-                        return a.title === qText && (!storeId || a.getAttribute("data-store-id") === storeId);
+                    currentLis.length === questions.length &&
+                    currentLis.every((li, i) => {
+                        const a = currentLinks[i];
+                        const entry = this._getRowEntry(li);
+                        if (!a || !entry) return false;
+                        const meta = rowMeta(questions[i], i);
+                        return entry.storeId === meta.storeId
+                            && entry.answerStoreId === meta.answerStoreId
+                            && entry.text === meta.text
+                            && entry.answer === meta.answer;
                     });
 
                 if (isSame && !force) {
@@ -1367,17 +1435,16 @@ window.TOC.UI = class UI {
                 let canPatchIncrementally = !showAnswersChanged && currentLis.length <= questions.length;
                 if (canPatchIncrementally) {
                     for (let i = 0; i < currentLis.length; i++) {
+                        const li = currentLis[i];
                         const link = currentLinks[i];
-                        if (!link) { canPatchIncrementally = false; break; }
-                        const q = questions[i];
-                        const qText = typeof q === "string" ? q : q.text;
-                        const storeId = q._storeId || q.id || (q.promptBarIndex !== undefined && q.promptBarIndex !== null ? `c1-${q.promptBarIndex}` : `toc-question-${i}`);
-                        const currentStoreId = link.getAttribute("data-store-id");
-                        if (storeId && currentStoreId && storeId !== currentStoreId) {
+                        const entry = this._getRowEntry(li);
+                        if (!link || !entry) { canPatchIncrementally = false; break; }
+                        const meta = rowMeta(questions[i], i);
+                        if (meta.storeId && entry.storeId && meta.storeId !== entry.storeId) {
                             canPatchIncrementally = false;
                             break;
                         }
-                        if (storeId.startsWith("toc-question-") && link.title !== qText && !(qText && link.title && qText.startsWith(link.title))) {
+                        if (meta.storeId.startsWith("toc-question-") && entry.text !== meta.text && !(meta.text && entry.text && meta.text.startsWith(entry.text))) {
                             canPatchIncrementally = false;
                             break;
                         }
@@ -1392,57 +1459,51 @@ window.TOC.UI = class UI {
                         const li = currentLis[i];
                         const link = currentLinks[i];
                         const q = questions[i];
-                        const qText = typeof q === "string" ? q : q.text;
-                        const questionId = `toc-question-${i}`;
-                        const answerId = `toc-answer-${i}`;
-                        const storeId = q._storeId || q.id || (q.promptBarIndex !== undefined && q.promptBarIndex !== null ? `c1-${q.promptBarIndex}` : questionId);
+                        const meta = rowMeta(q, i);
+                        const qPreview = formatDomPreview(meta.text, QUESTION_PREVIEW_MAX);
 
                         // Re-bind non-destructive host anchors without clobbering native element IDs
                         const qEl = (typeof q !== "string" && q.element) ? q.element : null;
                         if (qEl) {
-                            qEl.setAttribute("data-toc-q", questionId);
-                            if (!qEl.id || qEl.id.startsWith("toc-question-")) qEl.id = questionId;
+                            qEl.setAttribute("data-toc-q", meta.fallbackId);
+                            if (!qEl.id || qEl.id.startsWith("toc-question-")) qEl.id = meta.fallbackId;
                         }
                         const aEl = (typeof q !== "string" && q.answerElement) ? q.answerElement : null;
                         if (aEl) {
-                            aEl.setAttribute("data-toc-a", answerId);
-                            if (!aEl.id || aEl.id.startsWith("toc-answer-")) aEl.id = answerId;
+                            aEl.setAttribute("data-toc-a", `toc-answer-${i}`);
+                            if (!aEl.id || aEl.id.startsWith("toc-answer-")) aEl.id = `toc-answer-${i}`;
                         }
 
-                        if (link.title !== qText) {
-                            link.title = qText;
+                        this._registerRow(li, meta);
+
+                        link.setAttribute("data-num", i + 1);
+                        link.href = `#${meta.fallbackId}`;
+                        if (link.title !== qPreview) {
+                            link.title = qPreview;
                         }
                         const qSpan = link.querySelector(".toc-question-text");
-                        if (qSpan && qSpan.textContent !== qText) {
-                            qSpan.textContent = qText;
-                        }
-                        const copyBtn = li.querySelector(".toc-copy-btn");
-                        if (copyBtn && copyBtn.getAttribute("data-text") !== qText) {
-                            copyBtn.setAttribute("data-text", qText);
-                        }
-                        if (storeId && link.getAttribute("data-store-id") !== storeId) {
-                            link.setAttribute("data-store-id", storeId);
+                        if (qSpan && qSpan.textContent !== qPreview) {
+                            qSpan.textContent = qPreview;
                         }
 
-                        const answerText = (typeof q !== "string" && q.answer) ? q.answer : "";
-                        if (answerText) {
-                            li.setAttribute("data-answer", answerText);
-                            if (showAnswers) {
-                                const existingAnswerRow = li.querySelector(".toc-answer-row");
+                        if (showAnswers) {
+                            const existingAnswerRow = li.querySelector(".toc-answer-row");
+                            if (meta.answer) {
+                                const aPreview = formatDomPreview(meta.answer, ANSWER_PREVIEW_MAX);
                                 if (existingAnswerRow) {
                                     const answerSpan = existingAnswerRow.querySelector(".toc-answer-text");
-                                    if (answerSpan && answerSpan.textContent !== answerText) {
-                                        answerSpan.textContent = answerText;
-                                        answerSpan.title = answerText.substring(0, 500);
+                                    if (answerSpan && answerSpan.textContent !== aPreview) {
+                                        answerSpan.textContent = aPreview;
                                     }
-                                    const answerCopyBtn = existingAnswerRow.querySelector(".toc-answer-copy");
-                                    if (answerCopyBtn && answerCopyBtn.getAttribute("data-text") !== answerText) {
-                                        answerCopyBtn.setAttribute("data-text", answerText);
+                                    if (answerSpan && answerSpan.title !== aPreview) {
+                                        answerSpan.title = aPreview;
                                     }
                                 } else {
                                     const answerRow = this.createAnswerRow(q, i);
                                     if (answerRow) li.appendChild(answerRow);
                                 }
+                            } else if (existingAnswerRow) {
+                                existingAnswerRow.remove();
                             }
                         }
                     }
@@ -1469,7 +1530,7 @@ window.TOC.UI = class UI {
                         this.searchManager.updateSearchResults();
                     }
                 } else {
-                    // Full repopulate: Chat switched, item count decreased, or answer visibility changed
+                    // Full repopulate: Chat switched, item count decreased, prepended, or answer visibility changed
                     const savedScrollTop = tocList.scrollTop;
                     tocList.replaceChildren();
                     this.populateTOCList(tocList, questions);
@@ -1621,30 +1682,29 @@ window.TOC.UI = class UI {
             const link = e.target.closest("a");
             const qCopy = e.target.closest(".toc-copy-btn");
             const aCopy = e.target.closest(".toc-answer-copy");
-            const answerNav = e.target.closest(".toc-answer-content[data-nav-id]");
+            const answerNav = e.target.closest(".toc-answer-content");
+            const li = e.target.closest("li");
+            const entry = this._getRowEntry(li);
 
             if (link) {
                 e.preventDefault();
-                const activeItem = link.closest("li");
-                const storeId = link.getAttribute("data-store-id");
-                const fallbackId = link.getAttribute("href").substring(1);
-                await this._navigateRow(activeItem, storeId, fallbackId, tocList);
-            } else if (answerNav && !e.target.closest(".toc-answer-copy")) {
+                if (!entry) return;
+                await this._navigateRow(li, entry.storeId, entry.fallbackId, tocList);
+            } else if (answerNav && !aCopy) {
                 e.preventDefault();
+                if (!entry) return;
                 const activeItem = answerNav.closest(".toc-answer-row") || answerNav;
-                const fallbackId = answerNav.getAttribute("data-nav-id");
-                const storeId = answerNav.getAttribute("data-store-id") || fallbackId;
-                await this._navigateRow(activeItem, storeId, fallbackId, tocList);
+                await this._navigateRow(activeItem, entry.answerStoreId || entry.answerFallbackId, entry.answerFallbackId, tocList);
             } else if (qCopy) {
                 e.preventDefault();
                 e.stopPropagation();
-                const text = qCopy.getAttribute("data-text");
-                this.copyToClipboard(text, "Query copied!");
+                if (!entry) return;
+                this.copyToClipboard(entry.text, "Query copied!");
             } else if (aCopy) {
                 e.preventDefault();
                 e.stopPropagation();
-                const text = aCopy.getAttribute("data-text");
-                this.copyToClipboard(text, "Answer copied!");
+                if (!entry || !entry.answer) return;
+                this.copyToClipboard(entry.answer, "Answer copied!");
             }
         });
 
@@ -2036,11 +2096,9 @@ window.TOC.UI = class UI {
      * Creates an answer row for a question item if an answer exists.
      */
     createAnswerRow(item, index) {
-        const questionId = `toc-question-${index}`;
-        const answerId = `toc-answer-${index}`;
         const answerText = (typeof item !== "string" && item.answer) ? item.answer : "";
-        const answerElement = (typeof item !== "string" && item.answerElement) ? item.answerElement : null;
         if (!answerText) return null;
+        const preview = formatDomPreview(answerText, ANSWER_PREVIEW_MAX);
 
         const answerRow = document.createElement("div");
         answerRow.className = "toc-answer-row";
@@ -2053,21 +2111,15 @@ window.TOC.UI = class UI {
 
         const answerSpan = document.createElement("span");
         answerSpan.className = "toc-answer-text";
-        answerSpan.textContent = answerText;
-        answerSpan.title = answerText.substring(0, 500);
+        answerSpan.textContent = preview;
+        answerSpan.title = preview;
 
         answerContent.appendChild(badge);
         answerContent.appendChild(answerSpan);
-        answerContent.setAttribute("data-nav-id", answerElement ? answerId : questionId);
-        // v1.9.0: storeId for virtual navigation
-        const answerStoreId = item._answerId || answerId;
-        if (answerStoreId) answerContent.setAttribute("data-store-id", answerStoreId);
 
-        // Answer copy button (stores text in data attribute for delegation)
         const answerCopyBtn = document.createElement("button");
         answerCopyBtn.className = "toc-answer-copy";
         answerCopyBtn.title = "Copy answer";
-        answerCopyBtn.setAttribute("data-text", answerText);
 
         answerRow.appendChild(answerContent);
         answerRow.appendChild(answerCopyBtn);
@@ -2078,15 +2130,18 @@ window.TOC.UI = class UI {
      * Creates a single <li> item for the table of contents.
      */
     createTOCListItem(item, index, showAnswers) {
-        const questionText = typeof item === "string" ? item : item.text;
+        const questionText = typeof item === "string" ? item : (item.text || "");
         const element = typeof item === "string" ? null : item.element;
         const answerText = (typeof item !== "string" && item.answer) ? item.answer : "";
         const answerElement = (typeof item !== "string" && item.answerElement) ? item.answerElement : null;
 
         const questionId = `toc-question-${index}`;
         const answerId = `toc-answer-${index}`;
-        // v1.9.0: storeId for virtual navigation (Trap 15 — never store element)
-        const storeId = item._storeId || item.id || (item.promptBarIndex !== undefined && item.promptBarIndex !== null ? `c1-${item.promptBarIndex}` : questionId);
+        const storeId = (typeof item !== "string" && (item._storeId || item.id))
+            || (typeof item !== "string" && item.promptBarIndex !== undefined && item.promptBarIndex !== null ? `c1-${item.promptBarIndex}` : questionId);
+        const answerStoreId = (typeof item !== "string" && item._answerId) || answerId;
+        const answerFallbackId = answerElement ? answerId : questionId;
+        const qPreview = formatDomPreview(questionText, QUESTION_PREVIEW_MAX);
 
         if (element) {
             element.setAttribute("data-toc-q", questionId);
@@ -2107,34 +2162,32 @@ window.TOC.UI = class UI {
         if (questionText.startsWith("[Attachment")) {
             listItem.classList.add("toc-attachment-item");
         }
-        if (answerText) {
-            listItem.setAttribute("data-answer", answerText);
-        }
+        this._registerRow(listItem, {
+            storeId,
+            answerStoreId,
+            fallbackId: questionId,
+            answerFallbackId,
+            text: questionText,
+            answer: answerText,
+        });
 
         const link = document.createElement("a");
         link.href = `#${questionId}`;
         link.setAttribute("data-num", index + 1);
-        link.title = questionText;
-        link.setAttribute("data-store-id", storeId);
-        // Also store promptBarIndex for fallback navigation
-        if (item.promptBarIndex !== undefined && item.promptBarIndex !== null) {
-            link.setAttribute("data-prompt-idx", item.promptBarIndex);
-        }
+        link.title = qPreview;
 
         const qSpan = document.createElement("span");
         qSpan.className = "toc-question-text";
-        qSpan.textContent = questionText;
+        qSpan.textContent = qPreview;
         link.appendChild(qSpan);
 
         const questionRow = document.createElement("div");
         questionRow.className = "toc-question-row";
         questionRow.appendChild(link);
 
-        // Copy button (stores text in data attribute for delegation)
         const copyBtn = document.createElement("button");
         copyBtn.className = "toc-copy-btn";
         copyBtn.title = "Copy query";
-        copyBtn.setAttribute("data-text", questionText);
 
         questionRow.appendChild(copyBtn);
         listItem.appendChild(questionRow);
@@ -2151,6 +2204,7 @@ window.TOC.UI = class UI {
      * Renders the questions into tocList using a DocumentFragment for maximum performance.
      */
     populateTOCList(tocList, questions) {
+        this._resetRowRegistry();
         this.clearHostAnchors();
         const showAnswers = this.themeManager.settings.showAnswers;
         const fragment = document.createDocumentFragment();
@@ -2186,7 +2240,7 @@ window.TOC.UI = class UI {
         const searchClear = tocContainer.querySelector(`#${CONSTANTS.IDS.SEARCH_CLEAR}`);
         const listItems = Array.from(tocContainer.querySelectorAll("li"));
 
-        this.searchManager = new window.TOC.SearchManager(searchInput, searchClear);
+        this.searchManager = new window.TOC.SearchManager(searchInput, searchClear, (li) => this._getRowEntry(li));
         this.searchManager.setListItems(listItems);
     }
 
