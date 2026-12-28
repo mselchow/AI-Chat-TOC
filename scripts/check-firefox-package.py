@@ -378,8 +378,7 @@ def check_package(archive):
         "data_collection_permissions"
     )
     assert "update_url" not in gecko, "Unexpected gecko update_url"
-    if "strict_min_version" in gecko:
-        assert gecko["strict_min_version"] == EXPECTED_MIN_VERSION, gecko["strict_min_version"]
+    assert gecko.get("strict_min_version") == EXPECTED_MIN_VERSION, gecko.get("strict_min_version")
 
     assert len(manifest["permissions"]) == 3, manifest["permissions"]
     assert sorted(manifest["permissions"]) == sorted([*ALLOWED_ORIGINS, "storage"]), manifest[

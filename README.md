@@ -1,22 +1,33 @@
 # ChatGPT Outline for Firefox
 
-A Firefox-only fork of [AI Chat TOC](https://github.com/harshmann10/AI-Chat-TOC) targeting long **ChatGPT** (`https://chatgpt.com`) and **Gemini** (`https://gemini.google.com`) conversations. On current `main`, the packaged `0.1.0` Firefox manifest is still scoped to `https://chatgpt.com/*` and `storage` with no web-accessible resources until Gemini enablement changes land.
+A security-hardened, Firefox-only fork of [AI Chat TOC](https://github.com/harshmann10/AI-Chat-TOC) targeting long **ChatGPT** (`https://chatgpt.com`) and **Gemini** (`https://gemini.google.com`) conversations.
 
-The fork starts at **0.1.0** and uses an independent numeric `MAJOR.MINOR.PATCH` version in the Firefox manifest. Its stable Firefox add-on ID is `{bd5f6873-abc3-40de-b590-9daedf9aade7}`. The upstream baseline is [release v2.0.0](https://github.com/harshmann10/AI-Chat-TOC/releases/tag/v2.0.0) at [`e18513c40f72ffc5d743b65270d2300240ef8022`](https://github.com/harshmann10/AI-Chat-TOC/commit/e18513c40f72ffc5d743b65270d2300240ef8022).
+The packaged **0.1.0** Firefox Manifest V2 extension is scoped strictly to `https://chatgpt.com/*`, `https://gemini.google.com/*`, and `storage`, with `"strict_min_version": "140.0"`, stable Gecko ID `{bd5f6873-abc3-40de-b590-9daedf9aade7}`, `data_collection_permissions: { "required": ["none"] }`, strict CSP (`connect-src 'none'`), no `update_url`, and no `web_accessible_resources`. It uses an independent numeric `MAJOR.MINOR.PATCH` version scheme in [`manifests/firefox_manifest.json`](manifests/firefox_manifest.json).
 
-## Local data
+## Local data and DOM-only mode
 
-For both ChatGPT and Gemini, the outline is rebuilt on reload or when switching chats (from the page DOM and, on ChatGPT, the existing ChatGPT API; Gemini is DOM-only). Same-tab search and navigation use the in-memory index of prompt text, answer text, and conversation and message IDs. Account/workspace IDs and session tokens used by the ChatGPT API are held in memory. Distant jumps on ChatGPT can temporarily put a message ID in the current ChatGPT URL for native routing. Firefox manages its own browsing history and session restore. Explicit copy and download actions still export the selected outline.
+For both ChatGPT and Gemini, the outline is rebuilt on reload or when switching chats (from the page DOM and, on ChatGPT when assisted mode is active, the existing ChatGPT API; **Gemini is always DOM-only**). Same-tab search and navigation use an in-memory index of prompt text, answer text, and conversation/message IDs. Account/workspace IDs and session tokens used by the ChatGPT API remain in memory only. Distant jumps on ChatGPT can temporarily put a message ID in the current ChatGPT URL for native routing. Firefox manages its own browsing history and session restore. Explicit copy and download actions export the selected outline.
 
-The extension stores theme mode, accent themes (ChatGPT and Gemini), answer visibility, and docking preferences in extension-local storage. Each supported site keeps only its own allowlisted floating-geometry site-storage keys (floating position, dimensions, and collapsed state: `chatgpt-toc-position*`, `gemini-toc-position*`), with no conversation or credential persistence on either site.
+The popup provides **`DOM-only mode (loaded messages only)`** (default off on ChatGPT for API-assisted full-chat indexing and distant jumps; Gemini always makes zero direct extension network requests):
 
-On install, update, or Firefox startup, the fork removes legacy outline records, their index, the cache-clear timestamp, and the obsolete cache toggle from its own extension storage. Other settings are preserved. The fork has a distinct extension ID and cannot access the original extension's storage. Clear the cache in the original extension or uninstall it separately.
+- **Fail-closed startup:** The extension starts in an unresolved mode and sends zero direct ChatGPT requests until settings are read successfully. If storage is unavailable or returns an error, it stays fail-closed until a valid `storage.onChanged` event resolves `domOnlyMode`.
+- **Live switching and abort:** Turning DOM-only mode on aborts in-flight `chatgpt-api.js` requests, clears cached auth state, cancels active jumps and scans, resets the in-memory store, clears rendered rows and stale search hits immediately, and rebuilds strictly from mounted turns. Turning it off triggers a single guarded ChatGPT API refresh without duplicating observers, listeners, or panels. Changes sync across tabs via a single `storage.onChanged` listener.
+- **No auto-history scrolling in DOM-only mode:** On both ChatGPT and Gemini, clicking scan refreshes mounted turns only without automatic history scrolling or Gemini 10-turn batch loading. On ChatGPT, jumping to an already-mounted turn works, while unmounted turns report that the message is not loaded instead of writing permalink URLs or scrolling.
 
-The development harness no longer saves reports to site storage. If you explicitly saved a report with an older development build, its `toc-test-report` entry is in ChatGPT site storage, outside the fork's migration.
+The extension persists only allowlisted UI preferences in extension-local storage: theme mode, accent themes (ChatGPT and Gemini), answer visibility, docking preferences, and `domOnlyMode`. Each supported site keeps only its own allowlisted floating-geometry site-storage keys (floating position, dimensions, and collapsed state: `chatgpt-toc-position*`, `gemini-toc-position*`), with no conversation or credential persistence on either site.
+
+On install, update, or Firefox startup, the fork removes legacy outline records, their index, the cache-clear timestamp, and the obsolete cache toggle from its own extension storage while preserving valid UI preferences. Because the fork uses a distinct add-on ID, it cannot access the original extension's storage; clear or uninstall the original extension separately. The development harness no longer writes reports to site storage.
+
+## DOM data isolation
+
+- Full prompt text, answer text, and store/message IDs are stored in an isolated-world per-view in-memory row registry keyed by opaque sequential identifiers (`data-toc-row`), never in TOC DOM attributes (`data-answer`, `data-text`, and `data-store-id` are removed).
+- Rendered rows display bounded previews (`180` characters for questions; `200` characters for answers when `Show answers in TOC` is enabled) and bounded tooltips using `.textContent` only (never `innerHTML`). Search, copy, and export read full untruncated text from memory.
+- On Gemini, host scroll anchors use non-destructive synthetic `[data-toc-q]` and `[data-toc-a]` markers (`toc-question-N` / `toc-answer-N`) without overwriting native Gemini IDs or writing message text into the host DOM.
+- Route changes and DOM-only switches clear rendered TOC rows, the in-memory row registry, and search items immediately.
 
 ## Packaged Firefox network paths
 
-The isolated content script uses [`src/chatgpt-api.js`](src/chatgpt-api.js) for every direct request. All direct requests use `GET` on the exact HTTPS origin `https://chatgpt.com` only, with `credentials: 'include'`, no request body or referrer, and redirect rejection. **Gemini uses DOM-only extraction with zero direct extension network requests**; any older-turn batch loading on Gemini comes from scrolling Gemini's own page, not extension API calls.
+The isolated content script uses [`src/chatgpt-api.js`](src/chatgpt-api.js) for every direct request. All direct requests use `GET` on the exact HTTPS origin `https://chatgpt.com` only, with `credentials: 'include'`, no request body or referrer, and redirect rejection, and are gated by `domOnlyMode` (with active abort via `AbortSignal` / `abortAll()` on DOM-only or route switches). **Gemini uses DOM-only extraction with zero direct extension network requests**; any older-turn batch loading on Gemini in assisted mode comes from scrolling Gemini's own page, not extension API calls.
 
 | Path and allowed query | Purpose | Explicit auth headers |
 | --- | --- | --- |
@@ -25,41 +36,76 @@ The isolated content script uses [`src/chatgpt-api.js`](src/chatgpt-api.js) for 
 | `/backend-api/conversations/<id>/messages?num_turns=100&include_has_versions=true`, optionally with `&before=<cursor>` | Same-workspace fallback of up to five pages when mappings are incomplete or unavailable | Bearer token and the session account ID when supplied |
 | `/backend-api/share/<id>` | Read a public shared chat | None |
 
-The helper constructs paths from UUIDs and encodes the optional pagination cursor as one query value. It rejects credentials embedded in the URL and never forwards caller-supplied URLs, methods, bodies, or headers. The extension uses the session response for the bearer and sends a valid `account.id` as `ChatGPT-Account-Id` on both authenticated endpoints. Without that ID, it uses ChatGPT’s implicit session context. API diagnostics omit bodies, tokens, account IDs, and request URLs.
+The helper constructs paths from UUIDs, encodes the optional pagination cursor as one query value, rejects embedded URL credentials, and never forwards caller-supplied URLs, methods, bodies, or headers. The extension sends a valid `account.id` as `ChatGPT-Account-Id` on both authenticated endpoints, or relies on ChatGPT's implicit session context when no valid ID is supplied. API diagnostics omit bodies, tokens, account IDs, and request URLs.
 
-C3 coalesces session lookups within the active chat route and caches the bearer in memory for up to 60 seconds, shortened by token or session expiry. A new chat route gets a fresh session. A 401, 403, or classified authorization 404 can trigger one token refresh across mapping and pagination. The extension never enumerates workspaces or tries alternate account IDs. If full indexing is unavailable, the outline can still use mounted messages and the scan control.
+C3 coalesces session lookups within the active chat route and caches the bearer in memory for up to 60 seconds, shortened by token or session expiry. A new chat route gets a fresh session. A 401, 403, or classified authorization 404 can trigger one token refresh across mapping and pagination. The extension never enumerates workspaces or tries alternate account IDs.
 
-Route changes, page exits, and changes to the user or account IDs reported by a fresh session invalidate the previous auth and outline state. Permalink query changes preserve the current outline. If a context switch leaves the same chat ID on screen, the extension pauses DOM navigation because the still-mounted thread has no workspace marker. Opening a different chat or reloading restores DOM navigation. A switch that keeps the same URL and document can go undetected until the next session lookup, and changes absent from the session metadata are not observable. There is no background session polling.
+Route changes, page exits, and changes to user or account IDs reported by a fresh session invalidate previous auth and outline state. Permalink query changes preserve the current outline. If a context switch leaves the same chat ID mounted, DOM navigation pauses until a different chat opens or the page reloads.
 
-- **Messaging and background.** The background handles storage cleanup and sends the keyboard command. The popup sends a layout reset. Both are internal extension messages with a single action field and no network operation. The content script checks the sender and source page for each action. The package has no XHR, WebSocket, beacon, page-message network bridge, or injected page-world script. The development harness ships only in unpacked dev builds.
-- **ChatGPT page behavior.** Native navigation writes a validated message UUID to the current ChatGPT URL and dispatches `popstate`. ChatGPT's own router performs any resulting requests. Scanning, scrolling, and clicking existing ChatGPT controls can also cause ChatGPT itself to load older turns. Page navigation events carry no privileged request payload.
-- **Resource loading and external links.** The popup loads bundled scripts, CSS and an icon. The content stylesheet uses inline data-URI masks. Outline links target page fragments and exports use local blob URLs. The only external link is the static GitHub Sponsors URL, which opens on user click and contains no chat or account data.
-- **Scope.** The Firefox MV2 CSP restricts extension pages to packaged scripts, styles, and images and disallows their network connections. The content script's direct requests are checked by the helper. These controls and the host permission leave ChatGPT's own traffic and the rest of the browser outside their scope. [Mozilla's extension CSP documentation](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_Security_Policy)
+- **Messaging and background.** The background script handles legacy storage cleanup and forwards `Ctrl+Shift+F` (`toggle-toc`) only to exact `https://chatgpt.com` or `https://gemini.google.com` tabs. The popup sends layout reset messages. Both validate sender and exact origin, carry no network payload, and have no XHR, WebSocket, beacon, page-message network bridge, or injected page-world script. The development harness ships only in unpacked dev builds.
+- **Page behavior.** On ChatGPT in assisted mode, native navigation writes a validated message UUID to the current URL and dispatches `popstate`; ChatGPT's own router performs any resulting requests. Scrolling and clicking controls can cause ChatGPT or Gemini themselves to load older turns.
+- **Resource loading and external links.** The popup loads bundled scripts, CSS, and an icon. Content CSS uses inline data-URI masks. Outline links target page fragments and exports use local blob URLs. The only external link is the static GitHub Sponsors URL, which opens on user click and carries no chat or account data.
+- **Scope.** The Firefox MV2 CSP restricts extension pages to packaged scripts, styles, and images and disallows their network connections (`connect-src 'none'`). Content-script direct requests are checked by `chatgpt-api.js`. Host-page traffic and the rest of the browser remain outside extension scope. [Mozilla's extension CSP documentation](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_Security_Policy)
 
-## Build and temporarily load on Linux
+## Known limitations
 
-With PowerShell 7 (`pwsh`) available, run from the repository root:
+- **Unobservable same-document ChatGPT workspace switches:** If a workspace switch keeps the same URL and document without triggering a session lookup or changing session metadata, it cannot be detected until the next session lookup or navigation. There is no background session polling.
+- **No Markdown heading extraction:** The outline indexes conversation turns (prompts and answers), not headings inside assistant responses.
+- **Dual Gemini UI maintenance:** Extraction supports both Gemini's React/Tailwind UI and legacy Angular UI until Angular is retired.
+
+## Verification and temporary loading
+
+With Node.js 24 (or compatible), Python 3, `unzip`, and PowerShell 7 (`pwsh`) installed, run from the repository root:
 
 ```bash
-node --test scripts/test-memory-only-storage.js scripts/test-chatgpt-network.js
-pwsh -NoProfile -File ./build.ps1
-unzip -t firefox.zip
-python3 scripts/check-firefox-package.py firefox.zip
+bash scripts/verify.sh
 ```
 
-In a separate Firefox test profile, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the unsigned `firefox.zip`. Firefox removes the temporary add-on when it restarts. [Mozilla’s temporary installation guide](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)
+This runs, in order:
 
-For a manual smoke test, open a ChatGPT conversation, confirm outline search and navigation to an older turn, then switch chats and confirm that the outline updates. Change a popup setting and test the shortcut on ChatGPT and on an unrelated site.
+1. `node --check` on every tracked `.js` file.
+2. `node --test scripts/test-*.js` (memory-only storage, ChatGPT network/auth/workspace, Gemini dual-UI & origin guards, DOM-only mode, DOM data isolation, and package/build regression tests).
+3. `pwsh -NoProfile -File ./build.ps1` (cleans up `temp_build/` in a `finally` block).
+4. `unzip -t firefox.zip`.
+5. `python3 scripts/check-firefox-package.py firefox.zip` (archive hygiene, metadata, `strict_min_version`, exact origin/permission/CSP rules, script load order, strict packaged-file allowlist including `LICENSE`, `node --check` on packaged JS extracted from the archive, and a defense-in-depth static sink lint).
+6. `sha256sum firefox.zip`.
 
-`build.ps1` produces the Firefox distribution. `dev.ps1` stages separate unpacked Firefox and upstream Chromium folders with the development harness. The Firefox folder uses the same origin restrictions as the release.
+[CI](.github/workflows/checks.yml) runs `bash scripts/verify.sh` on branch pushes and pull requests with `contents: read`, `persist-credentials: false`, and zero secrets or publishing steps.
 
-## Baseline checks
+To load temporarily in Firefox, use a separate Firefox test profile, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the unsigned `firefox.zip`. Firefox removes temporary add-ons on restart. [Mozilla's temporary installation guide](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)
 
-- Built the unmodified upstream tree and then the fork with PowerShell 7.4.13 on Linux. Both Firefox archives passed `unzip -t`. The upstream ZIP has 14 entries. The fork ZIP has 15, including the MIT license. The 13 shared runtime files are byte-identical across packages: eight JavaScript files, popup HTML, two CSS files, and two icons.
-- Inspected the root Firefox MV2 manifest, verified every referenced file exists, and confirmed the archive omits dev tests and signing metadata. The production build emits only `firefox.zip`.
-- All 17 source JavaScript files passed `node --check` with Node 26.5.0. Offline, the five existing browser harness strategies registered and C6 extracted a synthetic turn from a stub DOM. The upstream [plan](PLAN.md) records the full browser harness run as pending and notes a pre-existing no-op if navigation is clicked during the initial store reset. Live Firefox and authenticated strategies were outside this verification.
-- [CI](.github/workflows/checks.yml) runs syntax, build and ZIP checks with read-only access on branch pushes and pull requests. This checkout has no tag-triggered, publishing, or signing workflow.
+`build.ps1` emits only `firefox.zip`. `dev.ps1` stages separate unpacked Firefox and upstream Chromium folders with the development harness.
+
+## Firefox MV2 retention rationale
+
+This fork stays on Firefox Manifest V2 with `"strict_min_version": "140.0"`:
+
+- Firefox continues supporting MV2 with non-persistent event pages, while `data_collection_permissions` requires Firefox 140+.
+- Keeping MV2 minimizes divergence from upstream and avoids MV3 optional host-permission UX friction on the two fixed target origins.
+- **Future MV3 reassessment note:** Runtime guards in [`src/background.js`](src/background.js), [`src/popup.js`](src/popup.js), [`src/ui.js`](src/ui.js), and [`src/main.js`](src/main.js) currently identify the Firefox fork via `manifest_version === 2` (`firefoxBuild`). Replace or decouple those guards before attempting any MV3 migration.
+
+## Unlisted AMO signing, rollback, and upstream updates
+
+- **Unlisted AMO signing (manual owner workflow only):** This repository contains no signing keys, update URL, or publishing/signing workflow. To obtain a signed build for persistent Firefox installation, the repository owner manually uploads a verified `firefox.zip` to AMO as an unlisted add-on under the stable ID `{bd5f6873-abc3-40de-b590-9daedf9aade7}`. After downloading the signed `.xpi`, record its SHA-256, verify that its payload matches the unsigned `firefox.zip` (differing only by `META-INF/` signature files), and verify behavior across a Firefox restart.
+- **Rollback and recovery:** Disable or remove the add-on via `about:addons` (and clear extension storage or site `*-toc-position*` keys if needed). To roll back, reinstall the previously verified signed `.xpi` or revert to a prior verified commit and re-run `bash scripts/verify.sh`.
+- **Selective upstream updates:** Port only targeted DOM/navigation fixes from upstream rather than doing full syncs. Keep exact two-origin scoping, memory-only storage, `domOnlyMode` gating and abort behavior, DOM data isolation, and zero-network Gemini operation intact, then pass `bash scripts/verify.sh` and manual Firefox smoke testing before merging.
+
+## Release provenance and status
+
+| Item | Value / Status |
+| --- | --- |
+| Upstream base | [`harshmann10/AI-Chat-TOC` v2.0.0](https://github.com/harshmann10/AI-Chat-TOC/releases/tag/v2.0.0) (`e18513c40f72ffc5d743b65270d2300240ef8022`) |
+| Selective Gemini port | `harshmann10/AI-Chat-TOC` commit `34ffd8561bfb26fc2c5c206c06f911d87a2bf6fe` (DOM-only dual-UI Gemini pieces only) |
+| Fork pre-hardening baseline | `ec075a4c1cd389286390e52c72a5cc014a2dff6c` |
+| Version & Gecko ID | `0.1.0` / `{bd5f6873-abc3-40de-b590-9daedf9aade7}` (`strict_min_version`: `140.0`, MV2, no `update_url`) |
+| Fork source SHA | Recorded on the release PR and tag for each candidate build |
+| Unsigned `firefox.zip` SHA-256 | Emitted per candidate build by `bash scripts/verify.sh` (non-reproducible across rebuilds due to manifest timestamping) |
+| Status: **code complete** | Yes (automated checks and `bash scripts/verify.sh` pass) |
+| Status: **Firefox validated** | Pending manual Firefox test checkpoint |
+| Status: **merged** | Pending manual Firefox validation |
+| Status: **signed** | Not signed (manual owner unlisted AMO submission only) |
+| Status: **installed** | Not installed |
 
 ## License and attribution
 
-The fork retains the upstream copyright notice and [MIT license](LICENSE), including in the ZIP. Upstream AI Chat TOC credits [chatgpt_toc by sk5268](https://github.com/sk5268/chatgpt_toc) as its foundation.
+The fork retains the upstream copyright notice and [MIT license](LICENSE), including in the packaged ZIP. Upstream AI Chat TOC credits [chatgpt_toc by sk5268](https://github.com/sk5268/chatgpt_toc) as its foundation.

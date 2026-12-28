@@ -210,6 +210,10 @@ test('rejects unauthorized origin, update_url, wrong name, non-numeric version, 
     const badMinVer = baseManifest();
     badMinVer.browser_specific_settings.gecko.strict_min_version = '120.0';
     assert.notEqual(runCheck(entriesArray(baseEntries(badMinVer))).status, 0);
+
+    const missingMinVer = baseManifest();
+    delete missingMinVer.browser_specific_settings.gecko.strict_min_version;
+    assert.notEqual(runCheck(entriesArray(baseEntries(missingMinVer))).status, 0);
 });
 
 test('rejects wrong script load order', () => {
