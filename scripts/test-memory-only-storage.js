@@ -73,6 +73,7 @@ for (const callback of [false, true]) {
             themeMode: 'dark',
             themes: { chatgpt: '#aabbcc', gemini: 'slate' },
             showAnswers: true,
+            domOnlyMode: true,
             stickyEnabled: true,
             preferredDockSide: 'left',
             dockedSide: 'left',
@@ -81,6 +82,7 @@ for (const callback of [false, true]) {
         assert.deepEqual(writes, [preferences]);
         const saved = plain(await safeStorage.get());
         assert.deepEqual(saved, preferences);
+        assert.deepEqual(plain(await safeStorage.read()), { ok: true, settings: preferences });
     });
 }
 
@@ -90,7 +92,7 @@ test('rejects conversation data as settings keys, nested fields and setting valu
         themes: { chatgpt: chat.accessToken, gemini: 'slate', ...chat },
     });
     assert.deepEqual(plain(await safeStorage.get()), { themes: { gemini: 'slate' } });
-    assert.deepEqual(reads, [['themeMode', 'themes', 'showAnswers', 'stickyEnabled', 'preferredDockSide', 'dockedSide']]);
+    assert.deepEqual(reads, [['themeMode', 'themes', 'showAnswers', 'domOnlyMode', 'stickyEnabled', 'preferredDockSide', 'dockedSide']]);
     const seen = [];
     safeStorage.onChanged(update => seen.push(plain(update)));
     changes[0]({
@@ -101,7 +103,7 @@ test('rejects conversation data as settings keys, nested fields and setting valu
     assert.deepEqual(seen, [{ themes: { chatgpt: 'emerald' } }]);
     await safeStorage.set({
         ...chat, [legacyKey]: chat, cacheEnabled: true,
-        themeMode: chat.text, dockedSide: chat.workspaceId, showAnswers: chat,
+        themeMode: chat.text, dockedSide: chat.workspaceId, showAnswers: chat, domOnlyMode: 'yes',
         themes: { claude: chat.answerText, chatgpt: 'rose', ...chat },
     });
     assert.deepEqual(writes, [{ themes: { chatgpt: 'rose' } }]);
@@ -288,7 +290,9 @@ test('API indexing, context switches and mounted-message fallback work without s
     const [mounted] = StoreManager.getStore().toLegacyQueries();
     assert.equal(mounted.text, 'Mounted prompt');
     assert.equal(await Virtual.Navigator.navigateTo(mounted._storeId, 'chatgpt'), true);
-    assert.deepEqual(reads, []);
+    const settingsKeys = plain(vm.runInContext('SETTINGS_KEYS', context));
+    assert.ok(reads.length >= 1);
+    assert.ok(reads.every(keys => Array.isArray(keys) && JSON.stringify(keys) === JSON.stringify(settingsKeys)));
     assert.deepEqual(writes, []);
     assert.equal(page.size, 0);
 });

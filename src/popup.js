@@ -189,6 +189,22 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
+    // ── DOM-only Mode toggle ─────────────────────────────────────
+    const domOnlyToggle = document.getElementById('toggle-dom-only-mode');
+
+    function refreshDomOnlyUI() {
+        if (domOnlyToggle) {
+            domOnlyToggle.checked = !!settings.domOnlyMode;
+        }
+    }
+
+    if (domOnlyToggle) {
+        domOnlyToggle.addEventListener('change', () => {
+            settings.domOnlyMode = domOnlyToggle.checked;
+            saveKey('domOnlyMode', settings.domOnlyMode);
+        });
+    }
+
     // ── Platform pills, palette & custom hex picker (v2.0.0) ────
     const platformPillsEl = document.getElementById('platform-pills');
     const paletteSwatchesEl = document.getElementById('palette-swatches');
@@ -476,6 +492,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         showSavedToast(saved ? 'Defaults reset' : 'Save failed');
         refreshModeUI();
         refreshShowAnswersUI();
+        refreshDomOnlyUI();
         refreshDockUI();
         renderThemePicker();
 
@@ -503,6 +520,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     selectedPlatform = await detectActivePlatform();
     refreshModeUI();
     refreshShowAnswersUI();
+    refreshDomOnlyUI();
     refreshDockUI();
     renderThemePicker();
 });

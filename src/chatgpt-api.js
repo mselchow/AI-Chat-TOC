@@ -25,11 +25,36 @@
         };
     }
 
-    async function request(path, headers, timeout, cache = 'default') {
-        if (!chatgptURL(location.href)) return failed();
+    const activeControllers = new Set();
+
+    function isValidSignal(signal) {
+        return signal === null || signal === undefined
+            || (typeof signal === 'object'
+                && typeof signal.aborted === 'boolean'
+                && typeof signal.addEventListener === 'function'
+                && typeof signal.removeEventListener === 'function');
+    }
+
+    function abortAll() {
+        for (const controller of activeControllers) {
+            try { controller.abort(); } catch { /* ignore */ }
+        }
+        activeControllers.clear();
+    }
+
+    async function request(path, headers, timeout, cache = 'default', externalSignal = null) {
+        if (!chatgptURL(location.href) || !isValidSignal(externalSignal)) return failed();
         const url = chatgptURL(origin + path);
         if (!url) return failed();
+        if (externalSignal?.aborted) return failed();
         const controller = new AbortController();
+        activeControllers.add(controller);
+        let abortedExternally = false;
+        const onExternalAbort = () => {
+            abortedExternally = true;
+            controller.abort();
+        };
+        if (externalSignal) externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         let timer = setTimeout(() => controller.abort(), timeout);
         try {
             const response = await fetch(url.href, {
@@ -42,6 +67,9 @@
                 signal: controller.signal,
             });
             clearTimeout(timer);
+            if (abortedExternally || controller.signal.aborted || externalSignal?.aborted) {
+                return failed();
+            }
             // Fetch rejects redirects before following them. Also reject any unexpected response
             // before attempting to read its body.
             if (response.redirected || response.type === 'opaqueredirect' || response.url !== url.href
@@ -59,9 +87,12 @@
                         }, timeout);
                     }),
                 ]);
+                if (abortedExternally || controller.signal.aborted || externalSignal?.aborted) {
+                    return failed();
+                }
                 return { ok: response.ok, status: response.status, json: async () => body };
             } catch {
-                const authStatus = response.status === 401 || response.status === 403;
+                const authStatus = !abortedExternally && (response.status === 401 || response.status === 403);
                 const status = controller.signal.aborted && !authStatus ? 0 : response.status;
                 controller.abort();
                 return failed(status);
@@ -70,6 +101,8 @@
             return failed();
         } finally {
             clearTimeout(timer);
+            activeControllers.delete(controller);
+            if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
         }
     }
 
@@ -88,22 +121,22 @@
         return headers;
     }
 
-    function conversation(id, token, full = false, accountId = '') {
+    function conversation(id, token, full = false, accountId = '', signal = null) {
         const headers = bearerHeaders(token, accountId);
-        if (!headers || !isId(id) || typeof full !== 'boolean') return failed();
+        if (!headers || !isId(id) || typeof full !== 'boolean' || !isValidSignal(signal)) return failed();
         const query = full ? '?include_full_conversation=true' : '';
-        return request(`/backend-api/conversation/${id}${query}`, headers, conversationTimeout, 'no-store');
+        return request(`/backend-api/conversation/${id}${query}`, headers, conversationTimeout, 'no-store', signal);
     }
 
-    function messages(id, token, cursor = '', accountId = '') {
+    function messages(id, token, cursor = '', accountId = '', signal = null) {
         const headers = bearerHeaders(token, accountId);
         if (!headers || !isId(id) || typeof cursor !== 'string'
-            || /[^a-z0-9._~+/=-]/i.test(cursor) || cursor.length > 1024) {
+            || /[^a-z0-9._~+/=-]/i.test(cursor) || cursor.length > 1024 || !isValidSignal(signal)) {
             return failed();
         }
         const query = new URLSearchParams({ num_turns: '100', include_has_versions: 'true' });
         if (cursor) query.set('before', cursor);
-        return request(`/backend-api/conversations/${id}/messages?${query}`, headers, conversationTimeout, 'no-store');
+        return request(`/backend-api/conversations/${id}/messages?${query}`, headers, conversationTimeout, 'no-store', signal);
     }
 
     window.TOC = window.TOC || {};
@@ -112,8 +145,10 @@
         isId,
         isBearerToken,
         isAccountId,
-        session: () => request('/api/auth/session', {}, shortTimeout, 'no-store'),
-        share: id => isId(id) ? request(`/backend-api/share/${id}`, acceptsJSON, shortTimeout) : failed(),
+        abortAll,
+        session: (signal = null) => request('/api/auth/session', {}, shortTimeout, 'no-store', signal),
+        share: (id, signal = null) => (isId(id) && isValidSignal(signal))
+            ? request(`/backend-api/share/${id}`, acceptsJSON, shortTimeout, 'default', signal) : failed(),
         conversation,
         messages,
     });

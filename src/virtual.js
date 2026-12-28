@@ -31,6 +31,34 @@ window.TOC.Virtual = (function () {
     const contextKey = () => Identity?.getContextKey() || location.href;
     const canReadChatDom = () => Identity?.canReadChatDom() !== false;
 
+    // Explicit mode state machine (fail-closed): no direct extension network
+    // request may run until storage confirms domOnlyMode === false.
+    let modeState = 'unresolved'; // 'unresolved' | 'assisted' | 'dom-only'
+    let modeResolutionPromise = null;
+    let activeSiteKey = null;
+    let activeOnUpdate = null;
+    let activeOnUnavailable = null;
+
+    function ensureModeResolved() {
+        if (modeState !== 'unresolved') return Promise.resolve(modeState);
+        if (modeResolutionPromise) return modeResolutionPromise;
+        const reader = window.TOC.safeStorage?.read;
+        if (typeof reader !== 'function') return Promise.resolve('unresolved');
+        modeResolutionPromise = Promise.resolve()
+            .then(() => reader())
+            .then((result) => {
+                if (modeState === 'unresolved' && result && result.ok === true) {
+                    modeState = result.settings?.domOnlyMode === true ? 'dom-only' : 'assisted';
+                }
+                return modeState;
+            })
+            .catch(() => modeState)
+            .finally(() => {
+                if (modeState === 'unresolved') modeResolutionPromise = null;
+            });
+        return modeResolutionPromise;
+    }
+
     function captureSession() {
         return { context: contextKey(), navGen: currentNavGen };
     }
@@ -920,6 +948,26 @@ window.TOC.Virtual = (function () {
                 return;
             }
 
+            if (modeState === 'unresolved') {
+                await ensureModeResolved();
+                if (scanGen !== myGen || scanAbort || !isCurrentSession(scanSession)) {
+                    if (ceilingTimer && scanGen === myGen) { clearTimeout(ceilingTimer); ceilingTimer = null; }
+                    if (scanGen === myGen) { isScanning = false; isPaused = false; scanAbort = false; }
+                    return;
+                }
+            }
+            if (modeState === 'dom-only') {
+                const added = C6.scanCurrent(siteKey, scanSession);
+                if (ceilingTimer && scanGen === myGen) { clearTimeout(ceilingTimer); ceilingTimer = null; }
+                if (scanGen === myGen && isCurrentSession(scanSession)) {
+                    isScanning = false;
+                    isPaused = false;
+                    scanAbort = false;
+                    if (onComplete) onComplete(added, { domOnly: true });
+                }
+                return;
+            }
+
             const gemSel = SELECTORS.gemini || {};
             const S = window.TOC.scroll;
             let totalFound = 0;
@@ -1721,6 +1769,7 @@ window.TOC.Virtual = (function () {
             // 1. Fast path — already mounted.
             let el = findEl(msg);
             if (el) return finish(el);
+            if (modeState === 'dom-only') return abort('dom-only-unmounted');
 
             const vh = container.clientHeight || 600;
             const total = (typeof store.apiTotal === 'number' && store.apiTotal > 1) ? store.apiTotal : null;
@@ -2158,6 +2207,16 @@ window.TOC.Virtual = (function () {
                 // -----------------------------------------------------------------
                 // LEGACY UI
                 // -----------------------------------------------------------------
+                if (modeState === 'dom-only') {
+                    const mountedEl = findMsgElement(msg);
+                    if (mountedEl) {
+                        mountedEl.scrollIntoView({ behavior: 'instant', block: 'start' });
+                        flashTargetOverlay(mountedEl);
+                        return true;
+                    }
+                    this.lastAbortReason = 'dom-only-unmounted';
+                    return false;
+                }
                 // ChatGPT: use prompt bars for user, 2-step for assistant.
                 // barIdx derivation: stored promptBarIndex first, then turnNumber
                 // parity ((n-1)/2 for odd user turns), then sequence position.
@@ -2299,7 +2358,20 @@ window.TOC.Virtual = (function () {
             state.token = null;
         };
 
+        const clearAuth = () => {
+            if (auth) {
+                clearToken(auth);
+                auth.pendingToken = null;
+                auth.identity = null;
+                auth = null;
+            }
+        };
+
         const syncAuthScope = () => {
+            if (modeState !== 'assisted') {
+                clearAuth();
+                return null;
+            }
             const ref = chatgptApi.conversationRef();
             const scope = pageActive && ref?.kind === 'c' ? contextKey() : null;
             if (auth && auth.scope !== scope) {
@@ -2580,7 +2652,7 @@ window.TOC.Virtual = (function () {
         };
 
         const fetchConversation = async (session = captureSession()) => {
-            if (!pageActive || !isCurrentSession(session)) return null;
+            if (modeState !== 'assisted' || !pageActive || !isCurrentSession(session)) return null;
             const ref = chatgptApi.conversationRef();
             if (!ref) return null;
             const { id: convId, kind } = ref;
@@ -2655,7 +2727,7 @@ window.TOC.Virtual = (function () {
                     }
                 }
 
-                if (!data || !pageActive || !isCurrentSession(session)) return null;
+                if (!data || modeState !== 'assisted' || !pageActive || !isCurrentSession(session)) return null;
 
                 // Parse
                 let messages = [];
@@ -2739,12 +2811,12 @@ window.TOC.Virtual = (function () {
         };
 
         const fetchAndMerge = async (session = captureSession(), onUnavailable) => {
-            if (!isChatGPTConversationPage() || !isCurrentSession(session)) return 0;
+            if (modeState !== 'assisted' || !isChatGPTConversationPage() || !isCurrentSession(session)) return 0;
             const store = StoreManager.getStore();
             const messages = await fetchConversation(session);
-            if (!isCurrentSession(session) || StoreManager.getStore() !== store) return 0;
+            if (modeState !== 'assisted' || !isCurrentSession(session) || StoreManager.getStore() !== store) return 0;
             if (!messages) {
-                if (chatgptApi.conversationRef()?.kind === 'c') onUnavailable?.();
+                if (modeState === 'assisted' && chatgptApi.conversationRef()?.kind === 'c') onUnavailable?.();
                 return 0;
             }
             if (messages.length === 0) return 0;
@@ -2801,17 +2873,74 @@ window.TOC.Virtual = (function () {
             }
         };
 
-        return { fetchConversation, fetchAndMerge, isChatGPTConversationPage, onContextChange: () => { syncAuthScope(); } };
+        return { fetchConversation, fetchAndMerge, isChatGPTConversationPage, clearAuth, onContextChange: () => { syncAuthScope(); } };
     })();
+
+    const makeGuardedUpdate = (session, onUpdate) => () => {
+        if (!isCurrentSession(session)) return;
+        try {
+            if (typeof onUpdate === 'function') onUpdate();
+        } catch (e) { /* ignore */ }
+    };
 
     // Route paths and observed identity changes invalidate every reader.
     // Permalink query changes preserve the current route context.
     Identity?.onContextChange(() => {
+        chatgptApi?.abortAll?.();
         C3.onContextChange();
         currentNavGen++;
         activeJumpToken++;
         C6.stop();
         C7.abort();
+    });
+
+    // Register ONE module-level storage listener for cross-tab domOnlyMode switches.
+    window.TOC.safeStorage?.onChanged?.((updates) => {
+        if (!updates || !Object.hasOwn(updates, 'domOnlyMode')) return;
+        const nextMode = updates.domOnlyMode === true ? 'dom-only' : 'assisted';
+        if (nextMode === modeState) return;
+        modeState = nextMode;
+
+        if (nextMode === 'dom-only') {
+            chatgptApi?.abortAll?.();
+            C3.clearAuth();
+            currentNavGen++;
+            activeJumpToken++;
+            C7.abort();
+            C6.stop();
+            StoreManager.resetStore();
+            try {
+                if (window.TOC.uiInstance && typeof window.TOC.uiInstance.clearRenderedRows === 'function') {
+                    window.TOC.uiInstance.clearRenderedRows();
+                } else {
+                    const tocEl = document.getElementById('toc-extension');
+                    const list = tocEl && tocEl.querySelector('ul');
+                    if (list && typeof list.replaceChildren === 'function') list.replaceChildren();
+                }
+            } catch (e) { /* ignore */ }
+            if (activeSiteKey) {
+                const session = captureSession();
+                const guardedUpdate = makeGuardedUpdate(session, activeOnUpdate);
+                C6.start(activeSiteKey, guardedUpdate, session);
+            }
+            return;
+        }
+
+        // Transition to 'assisted' (from 'dom-only' or 'unresolved')
+        currentNavGen++;
+        if (activeSiteKey) {
+            const session = captureSession();
+            const guardedUpdate = makeGuardedUpdate(session, activeOnUpdate);
+            C6.stop();
+            C6.start(activeSiteKey, guardedUpdate, session);
+            if (activeSiteKey === 'chatgpt') {
+                C3.fetchAndMerge(session, activeOnUnavailable).then((count) => {
+                    if (count > 0 && isCurrentSession(session) && modeState === 'assisted') {
+                        guardedUpdate();
+                    }
+                }).catch(() => { /* ignore */ });
+            }
+        }
     });
 
     // -------------------------------------------------------------------------
@@ -2825,36 +2954,45 @@ window.TOC.Virtual = (function () {
         findScrollContainer,
         isVirtualized,
         waitForElement,
-        // Start DOM indexing and schedule the ChatGPT API merge.
+        getMode: () => modeState,
+        isDomOnlyMode: () => modeState === 'dom-only',
+        // Start DOM indexing, resolve mode fail-closed, and schedule the ChatGPT API merge.
         async init(siteKey, onUpdate, onUnavailable) {
             currentNavGen++;
             const session = captureSession();
+            activeSiteKey = siteKey;
+            activeOnUpdate = onUpdate;
+            activeOnUnavailable = onUnavailable;
             console.log(`[TOC Virtual] Init for ${siteKey} (gen ${session.navGen})`);
-            const guardedUpdate = () => {
-                if (!isCurrentSession(session)) return;
-                try {
-                    if (typeof onUpdate === 'function') onUpdate();
-                } catch (e) { /* ignore */ }
-            };
+            const guardedUpdate = makeGuardedUpdate(session, onUpdate);
 
             if (!isCurrentSession(session)) return;
 
             C6.start(siteKey, guardedUpdate, session);
 
-            // C3 covers ChatGPT conversations and shared chats.
-            if (siteKey === 'chatgpt') {
+            const mode = await ensureModeResolved();
+            if (!isCurrentSession(session)) return;
+
+            // C3 covers ChatGPT conversations and shared chats in assisted mode only.
+            if (siteKey === 'chatgpt' && mode === 'assisted') {
                 setTimeout(async () => {
                     try {
-                        if (!isCurrentSession(session)) return;
+                        if (!isCurrentSession(session) || modeState !== 'assisted') return;
                         const count = await C3.fetchAndMerge(session, onUnavailable);
-                        if (count > 0) guardedUpdate();
+                        if (count > 0 && isCurrentSession(session) && modeState === 'assisted') guardedUpdate();
                     } catch (e) { /* ignore */ }
                 }, 1000);
             }
         },
         destroy() {
-            // Invalidate current generation + cancel pending C6/C7
+            // Invalidate current generation + abort active requests + cancel pending C6/C7
             currentNavGen++;
+            activeJumpToken++;
+            chatgptApi?.abortAll?.();
+            C3.clearAuth();
+            activeSiteKey = null;
+            activeOnUpdate = null;
+            activeOnUnavailable = null;
             C6.stop();
             C7.abort();
         },

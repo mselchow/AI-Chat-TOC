@@ -1258,6 +1258,33 @@ window.TOC.UI = class UI {
         } catch (e) { /* ignore */ }
     }
 
+    clearRenderedRows() {
+        this.clearHostAnchors();
+        try {
+            const tocEl = document.getElementById(window.TOC.CONSTANTS.IDS.TOC_CONTAINER);
+            const list = tocEl && tocEl.querySelector("ul");
+            if (list) list.replaceChildren();
+            if (this.searchManager && typeof this.searchManager.setListItems === "function") {
+                this.searchManager.setListItems([]);
+                if (typeof this.searchManager.updateSearchResults === "function") {
+                    this.searchManager.updateSearchResults();
+                }
+            }
+            const countEl = tocEl && tocEl.querySelector(".toc-count");
+            if (countEl) {
+                countEl.textContent = "";
+                countEl.classList.remove("scan-incomplete");
+                countEl.title = "";
+            }
+            const scanBtn = tocEl?.querySelector("#toc-scan-btn");
+            if (scanBtn) {
+                scanBtn.classList.remove("scanning");
+                scanBtn.title = "Scan full chat";
+            }
+            if (typeof this.clearUnseen === "function") this.clearUnseen();
+        } catch (e) { /* ignore */ }
+    }
+
     createTOC(force = false) {
         // Suppress rebuild during active user navigation, deferring so batch updates aren't dropped
         if (this.isNavigating && !force) {
@@ -1767,16 +1794,18 @@ window.TOC.UI = class UI {
             if (storeId && window.TOC && window.TOC.Virtual) {
                 let ok = await window.TOC.Virtual.Navigator.navigateTo(storeId, this.config.platformKey, onProgress);
                 if (!sameContext()) return;
-                if (!ok && fallbackId) {
+                const abortReason = window.TOC.Virtual.Navigator && window.TOC.Virtual.Navigator.lastAbortReason;
+                if (!ok && fallbackId && abortReason !== "dom-only-unmounted") {
                     const targetElement = document.getElementById(fallbackId);
                     if (targetElement) {
                         targetElement.scrollIntoView({ behavior: "smooth", block: "start" });
                         ok = true;
                     }
                 }
-                const abortReason = window.TOC.Virtual.Navigator && window.TOC.Virtual.Navigator.lastAbortReason;
                 const wasUserCancel = abortReason === "user-scroll" || abortReason === "user-cancel";
-                if (!ok && !wasUserCancel) {
+                if (!ok && abortReason === "dom-only-unmounted") {
+                    this.showToast("Message not loaded — scroll manually in DOM-only mode");
+                } else if (!ok && !wasUserCancel) {
                     this.showToast("Message not in view");
                 } else if (abortReason === "user-cancel") {
                     this.showToast("Navigation cancelled");
@@ -2338,7 +2367,7 @@ window.TOC.UI = class UI {
             }
         };
         try {
-            await virtual.C7.scan(this.config.platformKey, updateProgress, (found) => {
+            await virtual.C7.scan(this.config.platformKey, updateProgress, (found, meta) => {
                 if (!virtual._isCurrentSession(scanSession)) return;
                 const b = liveBtn();
                 b.classList.remove('scanning');
@@ -2348,6 +2377,10 @@ window.TOC.UI = class UI {
                 this.createTOC(true);
                 const tocContainer = document.getElementById(window.TOC.CONSTANTS.IDS.TOC_CONTAINER);
                 if (tocContainer) this.pulseContainer(tocContainer);
+                if ((meta && meta.domOnly) || (typeof virtual.isDomOnlyMode === 'function' && virtual.isDomOnlyMode())) {
+                    this.showToast('Loaded messages refreshed (auto-scan disabled in DOM-only mode)');
+                    return;
+                }
                 // Fix: Toast counts user only, not total
                 let userNew = found;
                 try {

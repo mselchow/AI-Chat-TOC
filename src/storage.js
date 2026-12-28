@@ -50,6 +50,7 @@ window.TOC.safeStorage = (function () {
                     break;
                 case 'showAnswers':
                 case 'stickyEnabled':
+                case 'domOnlyMode':
                     if (typeof value === 'boolean') settings[key] = value;
                     break;
                 case 'dockedSide':
@@ -71,12 +72,16 @@ window.TOC.safeStorage = (function () {
         return settings;
     }
 
-    async function get() {
+    async function read() {
         try {
-            return sanitizeSettings(await callLocal('get', SETTINGS_KEYS));
+            return { ok: true, settings: sanitizeSettings(await callLocal('get', SETTINGS_KEYS)) };
         } catch (e) {
-            return {};
+            return { ok: false, settings: {} };
         }
+    }
+
+    async function get() {
+        return (await read()).settings;
     }
 
     async function set(items) {
@@ -123,5 +128,5 @@ window.TOC.safeStorage = (function () {
         }
     }
 
-    return { get, set, onChanged, removeLegacyConversationCache };
+    return { read, get, set, onChanged, removeLegacyConversationCache };
 })();

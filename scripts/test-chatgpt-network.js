@@ -153,7 +153,8 @@ function setupC3(respond) {
     let pollLocation;
     let nextTimer = 0;
     const timers = new Map();
-    const { Virtual, StoreManager, ConversationIdentity } = load(['store.js', 'chatgpt-api.js', 'virtual.js'], {
+    const storageListeners = [];
+    const { Virtual, StoreManager, ConversationIdentity } = load(['themes.js', 'storage.js', 'store.js', 'chatgpt-api.js', 'virtual.js'], {
         location,
         history: {},
         setInterval: callback => { pollLocation = callback; },
@@ -165,6 +166,12 @@ function setupC3(respond) {
             return nextTimer;
         },
         clearTimeout: timer => timers.delete(timer),
+        browser: {
+            storage: {
+                local: { get: async () => ({ domOnlyMode: false }) },
+                onChanged: { addListener: fn => storageListeners.push(fn) },
+            },
+        },
         document: { querySelectorAll: () => [{ textContent: JSON.stringify({ accessToken: 'stale.bootstrap' }) }] },
         fetch: async (url, { headers, cache }) => {
             const { pathname: path, search } = new URL(url);
@@ -173,6 +180,9 @@ function setupC3(respond) {
             return { url, status, ok: status === 200, json: async () => body };
         },
     });
+    for (const listener of storageListeners) {
+        listener({ domOnlyMode: { newValue: false } }, 'local');
+    }
     return {
         calls,
         fetchConversation: Virtual.C3.fetchConversation,
