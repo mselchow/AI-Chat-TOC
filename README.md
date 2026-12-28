@@ -1,14 +1,14 @@
 # ChatGPT Outline for Firefox
 
-A Firefox-only fork of [AI Chat TOC](https://github.com/harshmann10/AI-Chat-TOC) for navigating long ChatGPT conversations. Firefox content scripts and keyboard routing are scoped to `https://chatgpt.com`. The package requests the ChatGPT host permission and `storage` and exposes no web-accessible resources.
+A Firefox-only fork of [AI Chat TOC](https://github.com/harshmann10/AI-Chat-TOC) targeting long **ChatGPT** (`https://chatgpt.com`) and **Gemini** (`https://gemini.google.com`) conversations. On current `main`, the packaged `0.1.0` Firefox manifest is still scoped to `https://chatgpt.com/*` and `storage` with no web-accessible resources until Gemini enablement changes land.
 
 The fork starts at **0.1.0** and uses an independent numeric `MAJOR.MINOR.PATCH` version in the Firefox manifest. Its stable Firefox add-on ID is `{bd5f6873-abc3-40de-b590-9daedf9aade7}`. The upstream baseline is [release v2.0.0](https://github.com/harshmann10/AI-Chat-TOC/releases/tag/v2.0.0) at [`e18513c40f72ffc5d743b65270d2300240ef8022`](https://github.com/harshmann10/AI-Chat-TOC/commit/e18513c40f72ffc5d743b65270d2300240ef8022).
 
 ## Local data
 
-The outline is rebuilt from the page and the existing ChatGPT API on reload or when switching chats. Same-tab search and navigation use the in-memory index of prompt text, answer text, and conversation and message IDs. Account/workspace IDs and session tokens used by the API are held in memory. Distant jumps can temporarily put a message ID in the current ChatGPT URL for native routing. Firefox manages its own browsing history and session restore. Explicit copy and download actions still export the selected outline.
+For both ChatGPT and Gemini, the outline is rebuilt on reload or when switching chats (from the page DOM and, on ChatGPT, the existing ChatGPT API; Gemini is DOM-only). Same-tab search and navigation use the in-memory index of prompt text, answer text, and conversation and message IDs. Account/workspace IDs and session tokens used by the ChatGPT API are held in memory. Distant jumps on ChatGPT can temporarily put a message ID in the current ChatGPT URL for native routing. Firefox manages its own browsing history and session restore. Explicit copy and download actions still export the selected outline.
 
-The extension stores theme mode, accent themes, answer visibility, and docking preferences in extension-local storage. The panel's floating position, dimensions, and collapsed state keep their existing ChatGPT site-storage keys.
+The extension stores theme mode, accent themes (ChatGPT and Gemini), answer visibility, and docking preferences in extension-local storage. Each supported site keeps only its own allowlisted floating-geometry site-storage keys (floating position, dimensions, and collapsed state: `chatgpt-toc-position*`, `gemini-toc-position*`), with no conversation or credential persistence on either site.
 
 On install, update, or Firefox startup, the fork removes legacy outline records, their index, the cache-clear timestamp, and the obsolete cache toggle from its own extension storage. Other settings are preserved. The fork has a distinct extension ID and cannot access the original extension's storage. Clear the cache in the original extension or uninstall it separately.
 
@@ -16,7 +16,7 @@ The development harness no longer saves reports to site storage. If you explicit
 
 ## Packaged Firefox network paths
 
-The isolated content script uses [`src/chatgpt-api.js`](src/chatgpt-api.js) for every direct request. All requests use `GET` on the exact HTTPS origin `https://chatgpt.com` with `credentials: 'include'`, no request body or referrer, and redirect rejection.
+The isolated content script uses [`src/chatgpt-api.js`](src/chatgpt-api.js) for every direct request. All direct requests use `GET` on the exact HTTPS origin `https://chatgpt.com` only, with `credentials: 'include'`, no request body or referrer, and redirect rejection. **Gemini uses DOM-only extraction with zero direct extension network requests**; any older-turn batch loading on Gemini comes from scrolling Gemini's own page, not extension API calls.
 
 | Path and allowed query | Purpose | Explicit auth headers |
 | --- | --- | --- |
