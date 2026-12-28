@@ -12,10 +12,10 @@ def check_package(archive):
         return archive.read(name)
 
     manifest = json.loads(read("manifest.json"))
-    match = "https://chatgpt.com/*"
+    allowed_matches = ["https://chatgpt.com/*", "https://gemini.google.com/*"]
 
     assert manifest["manifest_version"] == 2
-    assert sorted(manifest["permissions"]) == [match, "storage"], manifest["permissions"]
+    assert sorted(manifest["permissions"]) == sorted([*allowed_matches, "storage"]), manifest["permissions"]
     directives = dict(
         (parts[0], parts[1:])
         for directive in manifest["content_security_policy"].split(";")
@@ -32,8 +32,8 @@ def check_package(archive):
         assert key not in manifest, f"Unexpected manifest key {key}"
 
     [content] = manifest["content_scripts"]
-    assert content["matches"] == [match], content["matches"]
-    assert content["include_globs"] == [match], content.get("include_globs")
+    assert sorted(content["matches"]) == allowed_matches, content["matches"]
+    assert sorted(content["include_globs"]) == allowed_matches, content.get("include_globs")
     for key in ("all_frames", "match_about_blank", "match_origin_as_fallback"):
         assert not content.get(key), f"Unexpected content script scope {key}"
 

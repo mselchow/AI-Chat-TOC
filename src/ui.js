@@ -133,8 +133,6 @@ window.TOC.PositionManager = class PositionManager {
         element.style.removeProperty("width");
         element.style.removeProperty("height");
         element.style.removeProperty("max-height");
-        const list = element.querySelector("ul");
-        if (list) list.style.removeProperty("max-height");
     }
 
     applyPosition(element, x, y) {
@@ -494,8 +492,6 @@ window.TOC.DragManager = class DragManager {
 
             if (savedSize) {
                 this.positionManager.applySize(this.element, expandedWidth, expandedHeight);
-                const list = this.element.querySelector("ul");
-                if (list) list.style.maxHeight = "none";
             } else {
                 this.element.style.removeProperty("width");
                 this.element.style.removeProperty("height");
@@ -660,9 +656,6 @@ window.TOC.ResizeManager = class ResizeManager {
         if (this.isLeftResize && newLeft !== undefined) {
             this.element.style.left = `${newLeft}px`;
         }
-
-        const list = this.element.querySelector("ul");
-        if (list) list.style.maxHeight = "none";
     }
 
     getEffectiveMax() {
@@ -912,7 +905,8 @@ window.TOC.UI = class UI {
                     || Object.keys(request).length !== 1 || !Object.hasOwn(request, 'action')) return;
                 if (firefoxBuild) {
                     const source = request.action === "toggle-toc" ? "_generated_background_page.html" : "popup.html";
-                    if (location.origin !== 'https://chatgpt.com' || sender?.id !== api.runtime.id
+                    const allowedOrigin = location.origin === 'https://chatgpt.com' || location.origin === 'https://gemini.google.com';
+                    if (!allowedOrigin || sender?.id !== api.runtime.id
                         || sender.tab || sender.url !== api.runtime.getURL(source)) return;
                 }
                 if (request.action === "toggle-toc") {
@@ -1037,9 +1031,6 @@ window.TOC.UI = class UI {
         tocContainer.style.setProperty("transition", "none", "important");
         this.positionManager.applyPosition(tocContainer, x, y);
 
-        const list = tocContainer.querySelector("ul");
-        if (list) list.style.removeProperty("max-height");
-
         requestAnimationFrame(() => {
             tocContainer.style.removeProperty("transition");
         });
@@ -1134,14 +1125,19 @@ window.TOC.UI = class UI {
         // Re-apply the saved floating position AND size (constrained to
         // today's viewport — the saved ones may predate a window resize).
         const saved = this.positionManager.getSavedPosition();
-        const size = this.positionManager.getSavedSize() || { width: 300, height: 400 };
+        const savedSize = this.positionManager.getSavedSize();
+        const size = savedSize || { width: 300, height: 400 };
         if (saved) {
             const p = this.positionManager.constrainToViewport(saved.x, saved.y, size.width, size.height);
             this.positionManager.applyPosition(el, p.x, p.y);
         } else {
             this.positionManager.applyPosition(el, window.innerWidth - size.width - 40, 60);
         }
-        this.positionManager.applySize(el, size.width, size.height);
+        if (savedSize) {
+            this.positionManager.applySize(el, savedSize.width, savedSize.height);
+        } else {
+            this.positionManager.clearSize(el);
+        }
     }
 
     applyDockState(tocContainer) {
@@ -1250,17 +1246,31 @@ window.TOC.UI = class UI {
         }, 300);
     }
 
+    clearHostAnchors() {
+        try {
+            document.querySelectorAll("[data-toc-q], [data-toc-a], [id^='toc-question-'], [id^='toc-answer-']").forEach((node) => {
+                node.removeAttribute("data-toc-q");
+                node.removeAttribute("data-toc-a");
+                if (node.id && (node.id.startsWith("toc-question-") || node.id.startsWith("toc-answer-"))) {
+                    node.removeAttribute("id");
+                }
+            });
+        } catch (e) { /* ignore */ }
+    }
+
     createTOC(force = false) {
-        // Suppress rebuild during active user navigation
+        // Suppress rebuild during active user navigation, deferring so batch updates aren't dropped
         if (this.isNavigating && !force) {
             console.log("[TOC] Skipping - user is navigating");
+            this.debouncedCreateTOC();
             return;
         }
 
-        // Throttle: prevent rapid successive creates
+        // Throttle: prevent rapid successive creates without dropping the update
         const now = Date.now();
         if (!force && now - this.lastCreateTime < 300) {
             console.log("[TOC] Skipping - too soon since last create");
+            this.debouncedCreateTOC();
             return;
         }
         this.lastCreateTime = now;
@@ -1273,6 +1283,12 @@ window.TOC.UI = class UI {
         const questions = this.config.getQueries();
         if (questions.length === 0) {
             console.log("[TOC] No questions found, not creating TOC");
+            const stale = document.getElementById(window.TOC.CONSTANTS.IDS.TOC_CONTAINER);
+            const isScanningNow = !!(virtual && virtual.C7 && virtual.C7.isScanning && virtual.C7.isScanning());
+            if (stale && stale.parentNode && !isScanningNow) {
+                stale.parentNode.removeChild(stale);
+                this.clearHostAnchors();
+            }
             return;
         }
 
@@ -1305,8 +1321,14 @@ window.TOC.UI = class UI {
                     return;
                 }
 
-                // If identical but force is true (e.g. theme/settings change), just sync styles and return
+                // If identical but force is true (e.g. theme/settings change or scan finish), sync styles + count and return
                 if (isSame && force) {
+                    const isScanningNow = !!(virtual && virtual.C7 && virtual.C7.isScanning && virtual.C7.isScanning());
+                    if (countEl && !isScanningNow) {
+                        countEl.textContent = `${questions.length} queries`;
+                        countEl.classList.remove('scan-incomplete');
+                        countEl.title = '';
+                    }
                     try {
                         this.themeManager.applyTheme(existingTOC, this.config.platformKey);
                     } catch (e) { /* ignore */ }
@@ -1314,16 +1336,21 @@ window.TOC.UI = class UI {
                 }
 
                 // Check if we can patch existing items in-place and append new ones,
-                // or if we must do a full rebuild (chat switch, items deleted, or showAnswers toggled).
+                // or if we must do a full rebuild (chat switch, items deleted, prepended, or showAnswers toggled).
                 let canPatchIncrementally = !showAnswersChanged && currentLis.length <= questions.length;
                 if (canPatchIncrementally) {
                     for (let i = 0; i < currentLis.length; i++) {
                         const link = currentLinks[i];
                         if (!link) { canPatchIncrementally = false; break; }
                         const q = questions[i];
+                        const qText = typeof q === "string" ? q : q.text;
                         const storeId = q._storeId || q.id || (q.promptBarIndex !== undefined && q.promptBarIndex !== null ? `c1-${q.promptBarIndex}` : `toc-question-${i}`);
                         const currentStoreId = link.getAttribute("data-store-id");
                         if (storeId && currentStoreId && storeId !== currentStoreId) {
+                            canPatchIncrementally = false;
+                            break;
+                        }
+                        if (storeId.startsWith("toc-question-") && link.title !== qText && !(qText && link.title && qText.startsWith(link.title))) {
                             canPatchIncrementally = false;
                             break;
                         }
@@ -1339,7 +1366,21 @@ window.TOC.UI = class UI {
                         const link = currentLinks[i];
                         const q = questions[i];
                         const qText = typeof q === "string" ? q : q.text;
-                        const storeId = q._storeId || q.id || (q.promptBarIndex !== undefined && q.promptBarIndex !== null ? `c1-${q.promptBarIndex}` : `toc-question-${i}`);
+                        const questionId = `toc-question-${i}`;
+                        const answerId = `toc-answer-${i}`;
+                        const storeId = q._storeId || q.id || (q.promptBarIndex !== undefined && q.promptBarIndex !== null ? `c1-${q.promptBarIndex}` : questionId);
+
+                        // Re-bind non-destructive host anchors without clobbering native element IDs
+                        const qEl = (typeof q !== "string" && q.element) ? q.element : null;
+                        if (qEl) {
+                            qEl.setAttribute("data-toc-q", questionId);
+                            if (!qEl.id || qEl.id.startsWith("toc-question-")) qEl.id = questionId;
+                        }
+                        const aEl = (typeof q !== "string" && q.answerElement) ? q.answerElement : null;
+                        if (aEl) {
+                            aEl.setAttribute("data-toc-a", answerId);
+                            if (!aEl.id || aEl.id.startsWith("toc-answer-")) aEl.id = answerId;
+                        }
 
                         if (link.title !== qText) {
                             link.title = qText;
@@ -1657,6 +1698,19 @@ window.TOC.UI = class UI {
 
         const liveCountEl = () => document.querySelector(`#${window.TOC.CONSTANTS.IDS.TOC_CONTAINER} .toc-count`);
         const isScanningNow = () => !!(window.TOC && window.TOC.Virtual && window.TOC.Virtual.C7 && window.TOC.Virtual.C7.isScanning && window.TOC.Virtual.C7.isScanning());
+        if (isScanningNow() && window.TOC.Virtual.C7.abort) {
+            window.TOC.Virtual.C7.abort();
+            const scanBtn = document.querySelector('#toc-extension #toc-scan-btn');
+            if (scanBtn) {
+                scanBtn.classList.remove('scanning');
+                scanBtn.title = 'Scan full chat';
+            }
+            const c = liveCountEl();
+            if (c) {
+                const qCount = document.querySelectorAll('#toc-extension li:not(.toc-empty-search)').length;
+                c.textContent = `${qCount} queries`;
+            }
+        }
         if (!this._navOriginalCount) {
             const c = liveCountEl();
             this._navOriginalCount = c ? c.textContent : null;
@@ -1673,10 +1727,39 @@ window.TOC.UI = class UI {
         };
 
         try {
-            // Non-ChatGPT platforms: direct DOM scroll (Virtual.Navigator is ChatGPT-only).
+            // Non-ChatGPT platforms (Gemini): anchor-based bounded instant settle + overlay flash.
             if (this.config.platformKey !== "chatgpt") {
-                const targetElement = fallbackId ? document.getElementById(fallbackId) : null;
-                if (targetElement) targetElement.scrollIntoView({ behavior: "smooth", block: "start" });
+                const safeAnchorId = (typeof fallbackId === "string" && /^toc-(question|answer)-\d+$/.test(fallbackId))
+                    ? fallbackId : null;
+                const targetElement = safeAnchorId
+                    ? (document.querySelector(`[data-toc-q="${safeAnchorId}"], [data-toc-a="${safeAnchorId}"]`) || document.getElementById(safeAnchorId))
+                    : null;
+                if (targetElement) {
+                    const scrollContainer = (window.TOC && window.TOC.Virtual && typeof window.TOC.Virtual.findScrollContainer === "function")
+                        ? window.TOC.Virtual.findScrollContainer(this.config.platformKey)
+                        : null;
+                    const waitFrames = () => new Promise((resolve) => {
+                        let settled = false;
+                        const done = () => { if (!settled) { settled = true; resolve(); } };
+                        try {
+                            requestAnimationFrame(() => requestAnimationFrame(done));
+                        } catch (e) { done(); }
+                        setTimeout(done, 120);
+                    });
+                    for (let attempt = 0; attempt < 4; attempt++) {
+                        if (!sameContext() || !targetElement.isConnected) break;
+                        targetElement.scrollIntoView({ behavior: "instant", block: "start" });
+                        await waitFrames();
+                        if (!scrollContainer || typeof scrollContainer.getBoundingClientRect !== "function"
+                            || typeof targetElement.getBoundingClientRect !== "function") break;
+                        const cr = scrollContainer.getBoundingClientRect();
+                        const tr = targetElement.getBoundingClientRect();
+                        if (Math.abs(tr.top - cr.top) <= 48) break;
+                    }
+                    if (sameContext() && window.TOC && window.TOC.Virtual && typeof window.TOC.Virtual.flashTarget === "function") {
+                        window.TOC.Virtual.flashTarget(targetElement);
+                    }
+                }
                 restoreListScroll();
                 return;
             }
@@ -1977,11 +2060,17 @@ window.TOC.UI = class UI {
         const storeId = item._storeId || item.id || (item.promptBarIndex !== undefined && item.promptBarIndex !== null ? `c1-${item.promptBarIndex}` : questionId);
 
         if (element) {
-            element.id = questionId;
+            element.setAttribute("data-toc-q", questionId);
+            if (!element.id || element.id.startsWith("toc-question-")) {
+                element.id = questionId;
+            }
         }
 
         if (answerElement) {
-            answerElement.id = answerId;
+            answerElement.setAttribute("data-toc-a", answerId);
+            if (!answerElement.id || answerElement.id.startsWith("toc-answer-")) {
+                answerElement.id = answerId;
+            }
         }
 
         const listItem = document.createElement("li");
@@ -2033,6 +2122,7 @@ window.TOC.UI = class UI {
      * Renders the questions into tocList using a DocumentFragment for maximum performance.
      */
     populateTOCList(tocList, questions) {
+        this.clearHostAnchors();
         const showAnswers = this.themeManager.settings.showAnswers;
         const fragment = document.createDocumentFragment();
         questions.forEach((item, index) => {
@@ -2092,8 +2182,6 @@ window.TOC.UI = class UI {
 
         if (savedSize && !isCollapsed) {
             this.positionManager.applySize(tocContainer, width, height);
-            const list = tocContainer.querySelector("ul");
-            if (list) list.style.maxHeight = "none";
         }
 
         let x, y;
@@ -2214,7 +2302,7 @@ window.TOC.UI = class UI {
             try {
                 if (window.TOC.StoreManager) return window.TOC.StoreManager.getStore().getUserMessages().length;
             } catch (e) { }
-            return document.querySelectorAll('#toc-extension li').length;
+            return document.querySelectorAll('#toc-extension li:not(.toc-empty-search)').length;
         })();
         // v2.0.0: expected user-message total from C3 (only when C3 actually
         // merged — otherwise C6-only stores have only the current viewport and
@@ -2233,6 +2321,9 @@ window.TOC.UI = class UI {
         })();
         const updateProgress = (info) => {
             if (!virtual._isCurrentSession(scanSession)) return;
+            if (info.batchArrived) {
+                try { this.createTOC(true); } catch (e) { /* ignore */ }
+            }
             const countEl = liveCountEl();
             if (!countEl) return;
             if (info.paused) {

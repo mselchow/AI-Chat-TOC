@@ -313,12 +313,8 @@ const SITES = {
             }
         },
     },
-};
-
-// Keep upstream adapters available in the Chromium development build.
-if (!firefoxBuild) Object.assign(SITES, {
     // =========================================================================
-    // Gemini Configuration
+    // Gemini Configuration (DOM-only; zero extension API requests)
     // =========================================================================
     gemini: {
         name: "Gemini",
@@ -326,10 +322,10 @@ if (!firefoxBuild) Object.assign(SITES, {
         platformKey: "gemini",
         storageKey: "gemini-toc-position",
         selectors: {
-            userMessage: ".query-text-line, .user-message, .query, user-query",
-            sendButton: '[data-testid="submit-button"], button[type="submit"]',
-            promptInput: "textarea, #ask-input",
-            chatContainer: "main, [role='main']",
+            userMessage: "[data-test-id='user-query'], [data-testid='user-query'], user-query, .user-message, .query",
+            sendButton: 'button[aria-label="Send message"], button[aria-label*="Send"], button.send-button, [data-testid="submit-button"], button[type="submit"]',
+            promptInput: 'rich-textarea .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"], rich-textarea textarea, textarea, [data-test-id="prompt-input"] [contenteditable="true"], [data-test-id="prompt-input"]',
+            chatContainer: '[data-test-id="chat-container"] [class*="base-ui-disable-scrollbar"], infinite-scroller.chat-history, chat-window infinite-scroller, [role="main"], main',
         },
         delays: {
             pageLoad: 1500,
@@ -342,93 +338,10 @@ if (!firefoxBuild) Object.assign(SITES, {
         lastUrl: "",
 
         getQueries: function () {
-            const containerSelector = ".user-message, .query, user-query";
-            const containers = Array.from(document.querySelectorAll(containerSelector));
-            const groups = [];
-            const geminiAiSelector = '.model-response-text, .model-response, [class*="response"]';
-
-            if (containers.length) {
-                const aiElements = Array.from(document.querySelectorAll(geminiAiSelector));
-                containers.forEach((container) => {
-                    const lineNodes = Array.from(container.querySelectorAll(".query-text-line"));
-                    let text;
-                    if (lineNodes.length) {
-                        text = lineNodes.map((n) => n.textContent).join(" ").replace(/\s+/g, " ").trim();
-                    } else {
-                        text = container.textContent.replace(/\s+/g, " ").trim();
-                    }
-                    if (!text) text = "[Attachment]";
-
-                    // Extract AI answer from the next sibling model response
-                    let answer = "";
-                    let answerElement = null;
-                    try {
-                        const turnContainer = container.closest('.conversation-turn, [class*="turn"]') || container.parentElement;
-                        if (turnContainer) {
-                            let next = turnContainer.nextElementSibling;
-                            while (next) {
-                                const modelResp = next.querySelector('.model-response-text, .model-response, [class*="response"]');
-                                if (modelResp) {
-                                    answerElement = modelResp;
-                                    answer = modelResp.textContent.trim();
-                                    break;
-                                }
-                                if (next.querySelector('.user-message, .query')) break;
-                                next = next.nextElementSibling;
-                            }
-                        }
-                    } catch (e) { /* silently ignore */ }
-
-                    if (!answerElement) {
-                        answerElement = TOC_PERF.findAnswerElement(container, aiElements, containers);
-                        if (answerElement) answer = answerElement.textContent.trim();
-                    }
-
-                    groups.push({ text, element: container, answer, answerElement });
-                });
-            } else {
-                const nodes = Array.from(document.querySelectorAll(this.selectors.userMessage));
-                const aiElements = Array.from(document.querySelectorAll(geminiAiSelector));
-                for (let i = 0; i < nodes.length; i++) {
-                    const el = nodes[i];
-                    const isLine = el.classList && el.classList.contains("query-text-line");
-                    let text = "";
-
-                    if (isLine) {
-                        const prev = el.previousElementSibling;
-                        if (prev && prev.parentElement === el.parentElement && prev.classList.contains("query-text-line")) {
-                            continue;
-                        }
-                        const parts = [el.textContent];
-                        let j = i + 1;
-                        while (j < nodes.length && nodes[j].classList && nodes[j].classList.contains("query-text-line") && nodes[j].parentElement === el.parentElement) {
-                            parts.push(nodes[j].textContent);
-                            j++;
-                        }
-                        i = j - 1;
-                        text = parts.join(" ").replace(/\s+/g, " ").trim();
-                    } else {
-                        text = el.textContent.replace(/\s+/g, " ").trim();
-                    }
-
-                    if (!text) text = "[Attachment]";
-
-                    let answer = "";
-                    let answerElement = TOC_PERF.findAnswerElement(el, aiElements, nodes);
-                    if (answerElement) answer = answerElement.textContent.trim();
-                    groups.push({ text, element: el, answer, answerElement });
-                }
+            if (window.TOC && window.TOC.dom && typeof window.TOC.dom.extractGeminiQueries === "function") {
+                return window.TOC.dom.extractGeminiQueries();
             }
-
-            const seen = new Set();
-            return groups.filter((g) => {
-                const lower = g.text.toLowerCase();
-                if (lower.startsWith("hello,")) return false;
-                if (lower === "[attachment]") return true;
-                if (seen.has(lower)) return false;
-                seen.add(lower);
-                return true;
-            });
+            return [];
         },
 
         setupMonitor: function (onUpdate) {
@@ -440,6 +353,10 @@ if (!firefoxBuild) Object.assign(SITES, {
             }
         },
     },
+};
+
+// Keep upstream adapters available in the Chromium development build.
+if (!firefoxBuild) Object.assign(SITES, {
 
     // =========================================================================
     // Perplexity Configuration
@@ -758,13 +675,14 @@ if (!firefoxBuild) Object.assign(SITES, {
 // =============================================================================
 
 (function () {
-    if (firefoxBuild && location.origin !== 'https://chatgpt.com') return;
+    const FIREFOX_ALLOWED_ORIGINS = new Set(['https://chatgpt.com', 'https://gemini.google.com']);
+    if (firefoxBuild && !FIREFOX_ALLOWED_ORIGINS.has(location.origin)) return;
 
     let activeAdapter = null;
 
     for (const key in SITES) {
         const site = SITES[key];
-        if (location.host.includes(site.host)) {
+        if (location.hostname === site.host) {
             activeAdapter = site;
             break;
         }

@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "ChatGPT Outline for Firefox",
   "version": "0.1.0",
-  "description": "Adds a table of contents to ChatGPT conversations in Firefox.",
+  "description": "Adds a table of contents to ChatGPT and Gemini conversations in Firefox.",
   "icons": {
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
@@ -10,6 +10,7 @@
   "content_security_policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
   "permissions": [
     "https://chatgpt.com/*",
+    "https://gemini.google.com/*",
     "storage"
   ],
   "background": {
@@ -31,10 +32,12 @@
   "content_scripts": [
     {
       "matches": [
-        "https://chatgpt.com/*"
+        "https://chatgpt.com/*",
+        "https://gemini.google.com/*"
       ],
       "include_globs": [
-        "https://chatgpt.com/*"
+        "https://chatgpt.com/*",
+        "https://gemini.google.com/*"
       ],
       "js": [
         "themes.js",

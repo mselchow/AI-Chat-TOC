@@ -200,13 +200,27 @@ document.addEventListener('DOMContentLoaded', async () => {
     const customHueSlider = document.getElementById('custom-hue-slider');
     const customHexInput = document.getElementById('custom-hex-input');
 
-    const PLATFORMS = [{ key: 'chatgpt', name: 'ChatGPT', host: 'chatgpt.com' }];
+    const PLATFORMS = [
+        { key: 'chatgpt', name: 'ChatGPT', host: 'chatgpt.com', origin: 'https://chatgpt.com' },
+        { key: 'gemini', name: 'Gemini', host: 'gemini.google.com', origin: 'https://gemini.google.com' },
+    ];
     if (!firefoxBuild) PLATFORMS.push(
-        { key: 'claude', name: 'Claude', host: 'claude.ai' },
-        { key: 'gemini', name: 'Gemini', host: 'gemini.google.com' },
-        { key: 'perplexity', name: 'Perplexity', host: 'perplexity.ai' },
-        { key: 'grok', name: 'Grok', host: 'grok.com' }
+        { key: 'claude', name: 'Claude', host: 'claude.ai', origin: 'https://claude.ai' },
+        { key: 'perplexity', name: 'Perplexity', host: 'perplexity.ai', origin: 'https://perplexity.ai' },
+        { key: 'grok', name: 'Grok', host: 'grok.com', origin: 'https://grok.com' }
     );
+
+    const FIREFOX_ALLOWED_ORIGINS = new Set(['https://chatgpt.com', 'https://gemini.google.com']);
+
+    function getExactOrigin(url) {
+        if (!url || typeof url !== 'string') return null;
+        try {
+            const parsed = new URL(url);
+            return parsed.origin !== 'null' ? parsed.origin : null;
+        } catch (e) {
+            return null;
+        }
+    }
 
     let selectedPlatform = 'chatgpt';
     let customSaveTimer = null;
@@ -225,8 +239,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                     : await new Promise(r => api.tabs.query({ active: true, currentWindow: true }, r));
             } catch (e) { tabs = null; }
             const url = tabs && tabs[0] && tabs[0].url;
-            if (url) {
-                const match = PLATFORMS.find(p => url.includes(p.host));
+            const origin = getExactOrigin(url);
+            if (origin) {
+                const match = PLATFORMS.find(p => origin === p.origin);
                 if (match) return match.key;
             }
         } catch (e) { /* default to chatgpt */ }
@@ -439,9 +454,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         syncDynamicAccent();
     }
 
-    if (firefoxBuild) {
-        applyAllBtn?.remove();
-    } else if (applyAllBtn) {
+    if (applyAllBtn) {
+        if (firefoxBuild) {
+            applyAllBtn.title = 'Apply this accent color to ChatGPT and Gemini';
+        }
         applyAllBtn.addEventListener('click', () => {
             const activeThemeId = getPlatformThemeId(selectedPlatform);
             PLATFORMS.forEach(p => {
@@ -466,10 +482,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         // Reset layouts in tabs served by this build.
         const api = (typeof chrome !== 'undefined') ? chrome : (typeof browser !== 'undefined') ? browser : null;
         if (api && api.tabs) {
-            const query = firefoxBuild ? { url: 'https://chatgpt.com/*' } : {};
+            const query = firefoxBuild
+                ? { url: ['https://chatgpt.com/*', 'https://gemini.google.com/*'] }
+                : {};
             api.tabs.query(query, (tabs) => {
                 tabs.forEach(tab => {
-                    if (firefoxBuild && (!tab.url || new URL(tab.url).origin !== 'https://chatgpt.com')) return;
+                    if (firefoxBuild) {
+                        const origin = getExactOrigin(tab.url);
+                        if (!origin || !FIREFOX_ALLOWED_ORIGINS.has(origin)) return;
+                    }
                     api.tabs.sendMessage(tab.id, { action: "reset-toc-layout" }, () => {
                         void api.runtime.lastError;
                     });
@@ -479,7 +500,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     // ── Init ─────────────────────────────────────────────────────
-    if (!firefoxBuild) selectedPlatform = await detectActivePlatform();
+    selectedPlatform = await detectActivePlatform();
     refreshModeUI();
     refreshShowAnswersUI();
     refreshDockUI();

@@ -28,7 +28,6 @@
     /* Sizing */
     --toc-width: 320px;
     --toc-max-height: 70vh;
-    --toc-list-max-height: 45vh;
     --toc-collapsed-size: 44px;
     --toc-button-size: 32px;
 
@@ -508,8 +507,8 @@
     padding: var(--toc-spacing-sm) 0;
     margin: 0;
     overflow-y: auto;
-    max-height: var(--toc-list-max-height);
-    flex: 1;
+    flex: 1 1 auto;
+    min-height: 0;
     scrollbar-width: thin;
     scrollbar-color: var(--toc-border-secondary) transparent;
 }
