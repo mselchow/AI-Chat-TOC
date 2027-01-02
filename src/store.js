@@ -191,16 +191,26 @@ window.TOC.dom = {
      */
     _normText(el, skipSelector) {
         if (!el) return '';
-        try {
+        const isStrictDescendant = (root, node) => {
+            let cur = node;
+            while (cur && cur !== root) cur = cur.parentElement;
+            return cur === root && node !== root;
+        };
+        const walkRoot = (root) => {
             const BLOCK_TAGS = 'p, div, li, pre, blockquote, h1, h2, h3, h4, h5, h6, tr, td, th';
             const out = [];
             let lastBlock = null;
-            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
                 acceptNode(node) {
                     if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
                     const parent = node.parentElement;
                     if (!parent) return NodeFilter.FILTER_REJECT;
-                    if (skipSelector && parent.closest(skipSelector)) return NodeFilter.FILTER_REJECT;
+                    if (skipSelector) {
+                        const skipped = parent.closest(skipSelector);
+                        if (skipped && isStrictDescendant(root, skipped)) {
+                            return NodeFilter.FILTER_REJECT;
+                        }
+                    }
                     return NodeFilter.FILTER_ACCEPT;
                 },
             });
@@ -216,6 +226,12 @@ window.TOC.dom = {
                 lastBlock = blk;
             }
             return out.join('').replace(/\s+/g, ' ').trim();
+        };
+        try {
+            const text = walkRoot(el);
+            if (text) return text;
+            if (el.shadowRoot) return walkRoot(el.shadowRoot);
+            return '';
         } catch (e) {
             return '';
         }
@@ -233,6 +249,8 @@ window.TOC.dom = {
             const results = [];
             const seen = new Set();
             const USER_SKIP = '.cdk-visually-hidden, .screen-reader-user-query-label, h5, button, [data-testid="user-turn-actions"], [data-testid="user-prompt-collapse-toggle"], [aria-hidden="true"]';
+            const USER_SKIP_RELAXED = '.cdk-visually-hidden, .screen-reader-user-query-label, h5.cdk-visually-hidden, [data-testid="user-turn-actions"], [data-testid="user-prompt-collapse-toggle"], [role="toolbar"], svg, script, style';
+            const CHROME_ONLY_RE = /^(?:you said|edit|copy|more|show more|show less|expand|collapse)$/i;
             const ASST_SKIP = '.cdk-visually-hidden, .screen-reader-model-response-label, h6, thinking-overlay, model-thoughts, .response-container-header, .response-container-footer, sources-list, message-actions, button, [role="toolbar"], [data-testid="chat-response-action-bar"], [data-testid="image-media-container"], [data-testid="response-language-live-region"], [data-testid="table-more-options-button"], [data-testid="response-regenerate-button"], [aria-hidden="true"], script, style';
 
             const extractModelAnswer = (mr) => {
@@ -258,7 +276,13 @@ window.TOC.dom = {
                     const t = lineNodes.map((n) => this._normText(n, USER_SKIP)).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
                     if (t) return t;
                 }
-                return this._normText(container, USER_SKIP) || '[Attachment]';
+                const strict = this._normText(container, USER_SKIP);
+                if (strict) return strict;
+                const relaxed = this._normText(promptContentEl || container, USER_SKIP_RELAXED)
+                    .replace(/^you said\s*:?\s*/i, '')
+                    .trim();
+                if (relaxed && !CHROME_ONLY_RE.test(relaxed)) return relaxed;
+                return '[Attachment]';
             };
 
             const resolveTurnContainer = (container) => {
@@ -476,8 +500,18 @@ window.TOC.ConversationIdentity = (function () {
         return new URL(url).pathname.replace(/\/$/, '');
     }
 
+    function canonicalConversationPath(url) {
+        const path = conversationPath(url);
+        // ChatGPT Projects (/g/g-p-.../c/<id>) and Custom GPTs (/g/g-.../c/<id>)
+        // normalize between /c/<id> and /g/g-.../c/<id> (or update the project slug)
+        // for the same conversation. Workspace routes like /w/<workspace>/c/<id>
+        // intentionally remain distinct so workspace isolation is preserved.
+        const projectMatch = path.match(/^\/g\/g-[^/]+\/(c\/[a-f0-9-]+)$/i);
+        return projectMatch ? `/${projectMatch[1]}` : path;
+    }
+
     function contextRoute(url) {
-        return extractConversationId(url) ? conversationPath(url) : url;
+        return extractConversationId(url) ? canonicalConversationPath(url) : url;
     }
 
     function getContextKey() {
@@ -490,7 +524,7 @@ window.TOC.ConversationIdentity = (function () {
         const href = location.href;
         const id = extractConversationId(href);
         return !id || (id !== blockedDomId && (id !== currentConvId
-            || conversationPath(href) === conversationPath(currentUrl)));
+            || canonicalConversationPath(href) === canonicalConversationPath(currentUrl)));
     }
 
     function invalidateContext(blockDom) {
@@ -514,7 +548,7 @@ window.TOC.ConversationIdentity = (function () {
         const newId = extractConversationId(newUrl);
         if (newUrl !== currentUrl || newId !== currentConvId) {
             const oldId = currentConvId;
-            if (newId && newId === oldId && conversationPath(newUrl) !== conversationPath(currentUrl)) {
+            if (newId && newId === oldId && canonicalConversationPath(newUrl) !== canonicalConversationPath(currentUrl)) {
                 blockedDomId = newId;
             } else if (newId && newId !== blockedDomId) {
                 blockedDomId = null;

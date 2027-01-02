@@ -561,3 +561,32 @@ test('the API keeps authorization status when its response body misses the deadl
         assert.equal(result.status, status === 200 ? 0 : status);
     }
 });
+
+test('ChatGPT Project and Custom GPT path normalization preserves DOM access while /w/ workspace switch stays blocked', async () => {
+    const c3 = setupC3(path => path === sessionPath
+        ? [200, { accessToken: token, account: { id: account } }]
+        : [200, mapping]);
+    assert.equal(await c3.fetchAndMerge(), 1);
+    const store = c3.getStore();
+    assert.equal(c3.canReadChatDom(), true);
+
+    // /c/<id> <-> /g/g-p-.../c/<id> and project slug rename keep the same chat accessible
+    c3.navigate('/g/g-p-67a1-my-project/c/' + id);
+    assert.equal(c3.canReadChatDom(), true);
+    assert.equal(c3.getStore(), store);
+    assert.equal(store.size(), 1);
+
+    c3.navigate('/g/g-p-67a1-renamed/c/' + id);
+    assert.equal(c3.canReadChatDom(), true);
+    assert.equal(c3.getStore(), store);
+
+    c3.navigate('/c/' + id);
+    assert.equal(c3.canReadChatDom(), true);
+    assert.equal(c3.getStore(), store);
+
+    // Workspace routes (/w/<workspace>/c/<id>) must still isolate and block DOM reading
+    c3.navigate('/w/synthetic-workspace/c/' + id);
+    assert.equal(c3.canReadChatDom(), false);
+    assert.notEqual(c3.getStore(), store);
+    assert.equal(store.size(), 0);
+});

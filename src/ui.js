@@ -125,8 +125,8 @@ window.TOC.PositionManager = class PositionManager {
 
     applySize(element, width, height) {
         element.style.setProperty("width", `${width}px`, "important");
-        element.style.setProperty("height", `${height}px`, "important");
-        element.style.setProperty("max-height", "none", "important");
+        element.style.setProperty("max-height", `${height}px`, "important");
+        element.style.removeProperty("height");
     }
 
     clearSize(element) {
@@ -600,6 +600,8 @@ window.TOC.ResizeManager = class ResizeManager {
 
         this.isLeftResize = e.target.classList.contains("bottom-left");
         this.isResizing = true;
+        this.resizedVertically = false;
+        this.currentTargetHeight = null;
         this.startX = e.clientX;
         this.startY = e.clientY;
         this.startWidth = this.element.offsetWidth;
@@ -637,6 +639,10 @@ window.TOC.ResizeManager = class ResizeManager {
         const max = this.getEffectiveMax();
         const C = window.TOC.CONSTANTS.CONSTRAINTS;
 
+        if (Math.abs(deltaY) >= 10) {
+            this.resizedVertically = true;
+        }
+
         let newWidth, newHeight, newLeft;
 
         if (this.isLeftResize) {
@@ -651,7 +657,15 @@ window.TOC.ResizeManager = class ResizeManager {
             newHeight = Math.max(C.MIN_HEIGHT, Math.min(this.startHeight + deltaY, max.height));
         }
 
-        this.positionManager.applySize(this.element, newWidth, newHeight);
+        this.currentTargetHeight = newHeight;
+
+        if (this.resizedVertically) {
+            this.element.style.setProperty("width", `${newWidth}px`, "important");
+            this.element.style.setProperty("height", `${newHeight}px`, "important");
+            this.element.style.setProperty("max-height", "none", "important");
+        } else {
+            this.element.style.setProperty("width", `${newWidth}px`, "important");
+        }
 
         if (this.isLeftResize && newLeft !== undefined) {
             this.element.style.left = `${newLeft}px`;
@@ -682,7 +696,13 @@ window.TOC.ResizeManager = class ResizeManager {
         this.isResizing = false;
 
         const width = this.element.offsetWidth;
-        const height = this.element.offsetHeight;
+        const savedSize = this.positionManager.getSavedSize();
+        const height = (this.resizedVertically && Number.isFinite(this.currentTargetHeight))
+            ? Math.round(this.currentTargetHeight)
+            : (savedSize
+                ? savedSize.height
+                : Math.max(this.element.offsetHeight, Math.round(window.innerHeight * 0.7)));
+        this.positionManager.applySize(this.element, width, height);
         this.positionManager.saveSize(width, height);
 
         if (this.isLeftResize) {
@@ -732,8 +752,13 @@ window.TOC.ResizeManager = class ResizeManager {
 const QUESTION_PREVIEW_MAX = 180;
 const ANSWER_PREVIEW_MAX = 200;
 
+function unescapeMarkdownDisplay(text) {
+    if (typeof text !== "string") return "";
+    return text.replace(/\\([`*_{}\[\]()#+\-.!|>~])/g, "$1");
+}
+
 function formatDomPreview(text, maxLen) {
-    const normalized = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+    const normalized = unescapeMarkdownDisplay(text).replace(/\s+/g, " ").trim();
     if (normalized.length <= maxLen) return normalized;
     return normalized.slice(0, maxLen) + "\u2026";
 }
@@ -785,13 +810,19 @@ window.TOC.SearchManager = class SearchManager {
 
         this.allListItems.forEach((item) => {
             const entry = this.getRowText ? this.getRowText(item) : null;
-            const text = entry
-                ? String(entry.text || "").toLowerCase()
-                : (item.querySelector("a")?.textContent || "").toLowerCase();
-            const answer = entry
-                ? String(entry.answer || "").toLowerCase()
-                : "";
-            const shouldShow = searchTerm === "" || text.includes(searchTerm) || answer.includes(searchTerm);
+            const rawText = entry
+                ? String(entry.text || "")
+                : (item.querySelector("a")?.textContent || "");
+            const rawAnswer = entry ? String(entry.answer || "") : "";
+            const text = rawText.toLowerCase();
+            const unescapedText = unescapeMarkdownDisplay(rawText).toLowerCase();
+            const answer = rawAnswer.toLowerCase();
+            const unescapedAnswer = unescapeMarkdownDisplay(rawAnswer).toLowerCase();
+            const shouldShow = searchTerm === ""
+                || text.includes(searchTerm)
+                || unescapedText.includes(searchTerm)
+                || answer.includes(searchTerm)
+                || unescapedAnswer.includes(searchTerm);
             item.style.display = shouldShow ? "" : "none";
             if (shouldShow) matchCount++;
         });
@@ -1033,6 +1064,7 @@ window.TOC.UI = class UI {
         tocContainer.classList.remove(window.TOC.CONSTANTS.CLASSES.COLLAPSED);
         tocContainer.classList.remove("compact-mode"); // legacy class — retired in v2.0.0, harmless
         tocContainer.classList.remove("toc-sticky-enabled", "toc-docked-right", "toc-docked-left"); // v2.0.0: reset dock
+        this._syncPageDockClass("");
         this.themeManager.settings.stickyEnabled = false;
         this.themeManager.settings.preferredDockSide = "right";
         this.themeManager.settings.dockedSide = "";
@@ -1093,10 +1125,10 @@ window.TOC.UI = class UI {
     }
 
     // -----------------------------------------------------------------
-    // Docked ("sticky") panel — v2.0.0. Pins the panel to a viewport
-    // edge as a full-height column (overlay-only: the host page's layout
-    // is never pushed). Free drag & resize are disabled while docked;
-    // undocking restores the previously saved floating position.
+    // Docked ("sticky") panel — side-by-side push on desktop (>=768px)
+    // via html.toc-page-docked-{left,right}, overlay fallback <768px.
+    // Free drag & resize are disabled while docked; undocking restores
+    // the previously saved floating position.
     //
     // GEOMETRY WAR NOTE: applyPosition/applySize write inline styles with
     // "important", and inline-important BEATS stylesheet-important — the
@@ -1104,6 +1136,14 @@ window.TOC.UI = class UI {
     // its own inline-important geometry, and undocking strips it before
     // re-applying the saved floating position/size.
     // -----------------------------------------------------------------
+    _syncPageDockClass(side) {
+        const root = document.documentElement;
+        if (!root || !root.classList) return;
+        root.classList.remove("toc-page-docked-right", "toc-page-docked-left");
+        if (side === "right") root.classList.add("toc-page-docked-right");
+        else if (side === "left") root.classList.add("toc-page-docked-left");
+    }
+
     isDocked() {
         if (!this.themeManager.settings.stickyEnabled) return false;
         const side = this.themeManager.settings.dockedSide;
@@ -1120,7 +1160,7 @@ window.TOC.UI = class UI {
         set("height", "100vh");
         set("height", "100dvh");
         set("max-height", "none");
-        set("width", "min(340px, 90vw)");
+        set("width", "var(--toc-dock-width, 300px)");
         if (side === "right") {
             set("right", "0");
             set("left", "auto");
@@ -1160,7 +1200,10 @@ window.TOC.UI = class UI {
 
     applyDockState(tocContainer) {
         const el = tocContainer || document.getElementById(window.TOC.CONSTANTS.IDS.TOC_CONTAINER);
-        if (!el) return;
+        if (!el) {
+            this._syncPageDockClass("");
+            return;
+        }
         const stickyEnabled = !!this.themeManager.settings.stickyEnabled;
         el.classList.toggle("toc-sticky-enabled", stickyEnabled);
 
@@ -1174,7 +1217,7 @@ window.TOC.UI = class UI {
 
         if (side === "right" || side === "left") {
             // Never stay .collapsed while docked — collapsed CSS hides all
-            // content and would render a blank 340px column.
+            // content and would render a blank column.
             if (el.classList.contains(window.TOC.CONSTANTS.CLASSES.COLLAPSED)) {
                 el.classList.remove(window.TOC.CONSTANTS.CLASSES.COLLAPSED);
                 this.positionManager.saveCollapsedState(false);
@@ -1182,6 +1225,7 @@ window.TOC.UI = class UI {
             }
             el.classList.add(side === "right" ? "toc-docked-right" : "toc-docked-left");
             this.applyDockGeometry(el, side);
+            this._syncPageDockClass(side);
             if (dockBtn) {
                 dockBtn.classList.add("docked");
                 dockBtn.title = `Unpin panel (docked ${side})`;
@@ -1196,6 +1240,7 @@ window.TOC.UI = class UI {
                 this.clearDockGeometry(el);
                 this.restoreFloatingPosition(el);
             }
+            this._syncPageDockClass("");
             if (dockBtn) {
                 dockBtn.classList.remove("docked");
                 dockBtn.title = `Pin panel to ${prefSide} edge`;
@@ -1214,16 +1259,19 @@ window.TOC.UI = class UI {
         if (this.isDocked()) {
             // Undock: strip the dock-owned inline geometry and restore the
             // saved floating position AND size. Keep stickyEnabled true so
-            // #toc-dock-btn stays visible in the header for 1-click re-pin.
+            // #toc-dock-btn stays enabled for 1-click re-pin.
             if (el) {
                 this.clearDockGeometry(el);
                 this.restoreFloatingPosition(el);
             }
             this.themeManager.saveSetting("dockedSide", "");
+            this._syncPageDockClass("");
             this.showToast("Panel unpinned");
         } else {
             const side = this.themeManager.settings.preferredDockSide === "left" ? "left" : "right";
-            this.themeManager.saveSetting("dockedSide", side);
+            this.themeManager.settings.stickyEnabled = true;
+            this.themeManager.settings.dockedSide = side;
+            window.TOC.safeStorage.set({ stickyEnabled: true, dockedSide: side });
             this.showToast(`Panel pinned to ${side} edge`);
         }
         this.applyDockState(el);
@@ -1365,6 +1413,7 @@ window.TOC.UI = class UI {
             const isScanningNow = !!(virtual && virtual.C7 && virtual.C7.isScanning && virtual.C7.isScanning());
             if (stale && stale.parentNode && !isScanningNow) {
                 stale.parentNode.removeChild(stale);
+                this._syncPageDockClass("");
                 this._resetRowRegistry();
                 this.clearHostAnchors();
             }
@@ -1475,6 +1524,7 @@ window.TOC.UI = class UI {
                         }
 
                         this._registerRow(li, meta);
+                        li.classList.toggle("toc-attachment-item", meta.text.startsWith("[Attachment"));
 
                         link.setAttribute("data-num", i + 1);
                         link.href = `#${meta.fallbackId}`;

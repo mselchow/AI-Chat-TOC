@@ -27,6 +27,7 @@
 
     /* Sizing */
     --toc-width: 320px;
+    --toc-dock-width: clamp(260px, 24vw, 300px);
     --toc-max-height: 70vh;
     --toc-collapsed-size: 44px;
     --toc-button-size: 32px;
@@ -125,11 +126,11 @@
 }
 
 /* =================================================================== */
-/* Docked ("Sticky") Mode (v2.0.0)                                     */
-/* Full-height column pinned to a viewport edge. OVERLAY-ONLY: the     */
-/* host page's layout is never pushed. Drag & resize are disabled      */
-/* while docked (see DragManager/ResizeManager guards); geometry here  */
-/* is authoritative and !important-beats the saved inline styles.      */
+/* Docked ("Sticky") Mode (side-by-side on desktop, overlay <768px)    */
+/* Full-height column pinned to a viewport edge. On desktop viewports  */
+/* (>=768px), html.toc-page-docked-* pads body so chat content sits    */
+/* cleanly beside the panel without overlap; <768px falls back to      */
+/* overlay. Drag & resize are disabled while docked.                   */
 /* =================================================================== */
 
 #toc-extension.toc-docked-right,
@@ -140,7 +141,7 @@
     height: 100dvh !important;
     max-height: none !important;
     min-height: 0 !important;
-    width: min(340px, 90vw) !important;
+    width: var(--toc-dock-width) !important;
     border-radius: 0;
     border-top: none;
     border-bottom: none;
@@ -172,6 +173,35 @@
     right: auto !important;
     border-left: none;
     transform-origin: left center;
+}
+
+@media (min-width: 768px) {
+    html.toc-page-docked-right body,
+    html.toc-page-docked-left body {
+        box-sizing: border-box !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        overflow-x: hidden;
+    }
+
+    html.toc-page-docked-right body {
+        padding-right: var(--toc-dock-width) !important;
+    }
+
+    html.toc-page-docked-left body {
+        padding-left: var(--toc-dock-width) !important;
+    }
+
+    html.toc-page-docked-right body > :not(#toc-extension):not(.toc-toast):not(.toc-nav-flash-overlay),
+    html.toc-page-docked-left body > :not(#toc-extension):not(.toc-toast):not(.toc-nav-flash-overlay) {
+        max-width: 100% !important;
+    }
+}
+
+@media (max-width: 767px) {
+    :root {
+        --toc-dock-width: min(300px, 85vw);
+    }
 }
 
 /* =================================================================== */
@@ -1083,11 +1113,7 @@
     display: none !important;
 }
 
-/* Dock (pin) button (v2.0.0) — hidden unless Sticky Mode is enabled in Settings */
-#toc-extension:not(.toc-sticky-enabled) #toc-dock-btn {
-    display: none !important;
-}
-
+/* Dock (pin) button — always visible in expanded header for 1-click side-by-side dock */
 #toc-dock-btn {
     width: var(--toc-button-size);
     height: var(--toc-button-size);

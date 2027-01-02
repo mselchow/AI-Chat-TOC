@@ -647,3 +647,56 @@ test('Firefox origin guards in background.js, ui.js, main.js, and popup.js allow
     await getEl('reset-defaults')._on_click();
     assert.deepEqual(sentTabs.map(t => t.id), [1, 2]);
 });
+
+test('extractGeminiQueries recovers prompts wrapped in button, h5, or outer aria-hidden and keeps [Attachment] for empty turns', () => {
+    const wrappedButton = h('div', { id: 'gem-btn-1' }, [
+        h('section', { 'data-test-id': 'user-query' }, [
+            h('div', { 'data-testid': 'user-prompt-content' }, [
+                h('button', {}, [text('Any security concerns with Efkey?')]),
+            ]),
+        ]),
+        h('section', { 'data-test-id': 'model-response' }, [
+            h('div', { 'data-inline-copy-host': 'true' }, [text('No known incidents.')]),
+        ]),
+    ]);
+    const wrappedHeading = h('div', { id: 'gem-h5-2' }, [
+        h('section', { 'data-test-id': 'user-query' }, [
+            h('h5', {}, [text('Compare Orchard and Harbor')]),
+        ]),
+        h('section', { 'data-test-id': 'model-response' }, [
+            h('div', { 'data-inline-copy-host': 'true' }, [text('Comparison reply.')]),
+        ]),
+    ]);
+    const outerAriaHidden = h('div', { id: 'gem-aria-3' }, [
+        h('div', { 'aria-hidden': 'true' }, [
+            h('section', { 'data-test-id': 'user-query' }, [
+                h('div', { 'data-testid': 'user-prompt-content' }, [text('Prompt under outer aria-hidden')]),
+            ]),
+        ]),
+        h('section', { 'data-test-id': 'model-response' }, [
+            h('div', { 'data-inline-copy-host': 'true' }, [text('Outer aria answer.')]),
+        ]),
+    ]);
+    const attachmentOnly = h('div', { id: 'gem-att-4' }, [
+        h('section', { 'data-test-id': 'user-query' }, [
+            h('h5', { class: 'cdk-visually-hidden' }, [text('You said')]),
+            h('img', { src: 'upload.png' }),
+            h('button', {}, [text('Edit')]),
+        ]),
+        h('section', { 'data-test-id': 'model-response' }, [
+            h('div', { 'data-inline-copy-host': 'true' }, [text('Described the uploaded image.')]),
+        ]),
+    ]);
+
+    const scroller = h('div', { class: 'base-ui-disable-scrollbar' }, [
+        wrappedButton, wrappedHeading, outerAriaHidden, attachmentOnly,
+    ]);
+    const chatRoot = h('div', { 'data-test-id': 'chat-container' }, [scroller]);
+    const { TOC } = loadGeminiEnv('https://gemini.google.com/app/abcdef1234567890', [chatRoot]);
+    const rows = TOC.dom.extractGeminiQueries();
+    assert.equal(rows.length, 4);
+    assert.equal(rows[0].text, 'Any security concerns with Efkey?');
+    assert.equal(rows[1].text, 'Compare Orchard and Harbor');
+    assert.equal(rows[2].text, 'Prompt under outer aria-hidden');
+    assert.equal(rows[3].text, '[Attachment]');
+});

@@ -334,3 +334,249 @@ test('progressive answer updates, prepended reordering, and clearRenderedRows ke
     await ul.dispatchClick(oldLi.querySelector('.toc-copy-btn'));
     assert.equal(env.copied.length, copiedBefore);
 });
+
+test('Markdown backslash escapes are cleaned in preview and search while preserving literal paths and raw copy text', async () => {
+    const rawQ = '\\# Comprehensive 2027 \\(draft\\) C:\\Users\\name';
+    const rawA = '1\\. First item with eighty-six \\*notes\\*';
+    const env = setupUI([{ _storeId: 'md-1', _answerId: 'md-a1', text: rawQ, answer: rawA }], true);
+    await env.render();
+    const toc = env.getTOC();
+    const li = toc.querySelector('li');
+    const link = li.querySelector('a');
+    const qSpan = li.querySelector('.toc-question-text');
+    const aSpan = li.querySelector('.toc-answer-text');
+
+    assert.equal(qSpan.textContent, '# Comprehensive 2027 (draft) C:\\Users\\name');
+    assert.equal(link.title, '# Comprehensive 2027 (draft) C:\\Users\\name');
+    assert.equal(aSpan.textContent, '1. First item with eighty-six *notes*');
+    assert.equal(aSpan.title, '1. First item with eighty-six *notes*');
+
+    // Search matches unescaped Markdown text
+    const search = env.ui.searchManager;
+    search.searchInput.value = '# comprehensive';
+    search.updateSearchResults();
+    assert.equal(li.style.display, '');
+    search.searchInput.value = '1. first item';
+    search.updateSearchResults();
+    assert.equal(li.style.display, '');
+
+    // Copy retains exact raw text
+    const ul = toc.querySelector('ul');
+    await ul.dispatchClick(li.querySelector('.toc-copy-btn'));
+    assert.equal(env.copied.at(-1), rawQ);
+    await ul.dispatchClick(li.querySelector('.toc-answer-copy'));
+    assert.equal(env.copied.at(-1), rawA);
+
+    // Attachment class toggles off on incremental upgrade
+    const envAtt = setupUI([{ _storeId: 'att-1', text: '[Attachment]', answer: '' }], false);
+    await envAtt.render();
+    const attLi = envAtt.getTOC().querySelector('li');
+    assert.equal(attLi.classList.contains('toc-attachment-item'), true);
+    envAtt.setQueries([{ _storeId: 'att-1', text: 'Real prompt text', answer: '' }]);
+    await envAtt.render();
+    assert.equal(attLi.classList.contains('toc-attachment-item'), false);
+});
+
+test('side-by-side docking syncs html classes, clears on undock/reset/0-query, and applySize uses max-height', async () => {
+    const env = setupUI([{ _storeId: 'dock-1', text: 'Orchard prompt', answer: 'Harbor reply' }], false);
+    await env.render();
+    const toc = env.getTOC();
+    const docEl = env.doc.documentElement;
+
+    // applySize uses max-height and removes fixed height so short chats hug naturally
+    toc.style.setProperty('height', '220px');
+    env.ui.positionManager.applySize(toc, 320, 420);
+    assert.equal(toc.style.getPropertyValue('width'), '320px');
+    assert.equal(toc.style.getPropertyValue('max-height'), '420px');
+    assert.equal(toc.style.getPropertyValue('height'), '');
+
+    // 1-click dock from floating enables stickyEnabled and pushes page right
+    env.ui.themeManager.settings.stickyEnabled = false;
+    env.ui.themeManager.settings.preferredDockSide = 'right';
+    env.ui.themeManager.settings.dockedSide = '';
+    env.ui.toggleDock(toc);
+    assert.equal(env.ui.themeManager.settings.stickyEnabled, true);
+    assert.equal(docEl.classList.contains('toc-page-docked-right'), true);
+    assert.equal(docEl.classList.contains('toc-page-docked-left'), false);
+
+    // Undock clears page class
+    env.ui.toggleDock(toc);
+    assert.equal(docEl.classList.contains('toc-page-docked-right'), false);
+
+    // Left dock + resetLayout clears page class
+    env.ui.themeManager.settings.preferredDockSide = 'left';
+    env.ui.toggleDock(toc);
+    assert.equal(docEl.classList.contains('toc-page-docked-left'), true);
+    env.ui.resetLayout();
+    assert.equal(docEl.classList.contains('toc-page-docked-left'), false);
+
+    // Right dock + 0-query route removal clears page class
+    env.ui.themeManager.settings.preferredDockSide = 'right';
+    env.ui.toggleDock(toc);
+    assert.equal(docEl.classList.contains('toc-page-docked-right'), true);
+    env.setQueries([]);
+    await env.render();
+    assert.equal(docEl.classList.contains('toc-page-docked-right'), false);
+    assert.equal(env.getTOC(), null);
+});
+
+test('C6 observes characterData, rekeys streaming fallback IDs, and updates live search for streamed answers', async () => {
+    const observeCalls = [];
+    let obsCallback = null;
+    const docEl = new FakeEl('html');
+    const body = new FakeEl('body');
+    const head = new FakeEl('head');
+    docEl.appendChild(head);
+    docEl.appendChild(body);
+    const scroller = new FakeEl('div');
+    scroller.className = 'thread-scroll-container';
+    scroller.clientHeight = 500;
+    scroller.scrollHeight = 1200;
+    scroller.offsetHeight = 500;
+    scroller.offsetParent = body;
+    const turn = new FakeEl('div');
+    turn.setAttribute('data-turn-key', 'turn-uuid-1');
+    turn.offsetTop = 0;
+    const userBubble = new FakeEl('div');
+    userBubble.setAttribute('data-user-message-bubble', 'true');
+    userBubble.textContent = 'Reply with Orchard and Harbor';
+    const assistantUnit = new FakeEl('div');
+    assistantUnit.setAttribute('data-chatgpt-search-unit-key', 'fallback-turn-1:0:assistant');
+    const assistantMsg = new FakeEl('div');
+    assistantMsg.setAttribute('data-markdown-text-style', 'assistant-message');
+    assistantMsg.textContent = 'Thinking...';
+    assistantUnit.appendChild(assistantMsg);
+    turn.appendChild(userBubble);
+    turn.appendChild(assistantUnit);
+    scroller.appendChild(turn);
+    body.appendChild(scroller);
+
+    const origMatch = matchSimple;
+    const attrMatch = (el, sel) => {
+        const attrRe = /\[([^\]=^$*]+)(?:(\^=|\$=|\*=|=)"?([^"\]]*)"?)?\]/g;
+        const attrs = [];
+        const rest = sel.replace(attrRe, (_, k, op, v) => { attrs.push([k, op, v]); return ''; });
+        if (rest.trim() && !origMatch(el, rest)) return false;
+        return attrs.every(([k, op, v]) => {
+            const val = el.getAttribute(k);
+            if (val === null) return false;
+            if (!op) return true;
+            if (op === '=') return val === v;
+            if (op === '$=') return val.endsWith(v);
+            if (op === '^=') return val.startsWith(v);
+            if (op === '*=') return val.includes(v);
+            return false;
+        });
+    };
+    const patchQuery = el => {
+        el.querySelectorAll = sel => {
+            if (sel.includes(',')) {
+                return sel.split(',').flatMap(s => el.querySelectorAll(s.trim()));
+            }
+            const parts = sel.trim().split(/\s+/);
+            let pool = [el];
+            for (const part of parts) {
+                const next = [];
+                for (const root of pool) {
+                    const walk = node => {
+                        for (const c of node.children) {
+                            if (attrMatch(c, part)) next.push(c);
+                            walk(c);
+                        }
+                    };
+                    walk(root);
+                }
+                pool = next;
+            }
+            return pool;
+        };
+        el.querySelector = sel => el.querySelectorAll(sel)[0] || null;
+        for (const c of el.children) patchQuery(c);
+    };
+    patchQuery(docEl);
+
+    const doc = {
+        body, head, documentElement: docEl,
+        hidden: false,
+        createElement: tag => { const el = new FakeEl(tag); patchQuery(el); return el; },
+        createDocumentFragment: () => new FakeEl('fragment'),
+        getElementById: id => docEl.querySelector(`#${id}`),
+        querySelector: sel => docEl.querySelector(sel),
+        querySelectorAll: sel => docEl.querySelectorAll(sel),
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    const ctx = vm.createContext({
+        URL, URLSearchParams, Set, Map, Date, AbortController, performance,
+        document: doc,
+        location: new URL('https://chatgpt.com/c/00000000-0000-4000-8000-000000000099'),
+        history: {},
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        matchMedia: () => ({ matches: false }),
+        getComputedStyle: () => ({ overflowY: 'auto', flexDirection: 'column' }),
+        MutationObserver: class {
+            constructor(cb) { this.cb = cb; }
+            observe(target, opts) {
+                observeCalls.push({ target, opts, cb: this.cb });
+                if (target === scroller) obsCallback = this.cb;
+            }
+            disconnect() {}
+        },
+        requestAnimationFrame: cb => { cb(); return 0; },
+        setTimeout: fn => { fn(); return 0; },
+        clearTimeout() {},
+        setInterval: () => 0,
+        addEventListener() {},
+        removeEventListener() {},
+        chrome: {
+            runtime: {
+                id: 'synthetic-addon',
+                getManifest: () => ({ manifest_version: 2, version: '0.1.0' }),
+                getURL: f => `moz-extension://synthetic/${f}`,
+                onMessage: { addListener() {} },
+            },
+            storage: {
+                local: { get: (_k, cb) => cb({ domOnlyMode: true }), set: (_u, cb) => cb?.() },
+                onChanged: { addListener() {} },
+            },
+        },
+        console: { log() {}, debug() {}, warn() {}, error() {} },
+    });
+    ctx.window = ctx;
+    for (const file of ['themes.js', 'storage.js', 'store.js', 'chatgpt-api.js', 'virtual.js', 'ui.js']) {
+        vm.runInContext(source(file), ctx, { filename: file });
+    }
+    const ui = new ctx.TOC.UI({
+        name: 'ChatGPT',
+        platformKey: 'chatgpt',
+        storageKey: 'chatgpt-toc-position',
+        selectors: { sendButton: '', promptInput: '' },
+        delays: { pageLoad: 0 },
+        getQueries: () => ctx.TOC.StoreManager.getStore().toLegacyQueries(),
+    });
+    ctx.TOC.Virtual.C6.start('chatgpt', () => ui.createTOC(true));
+    await new Promise(r => setImmediate(r));
+
+    const c6Obs = observeCalls.find(c => c.target === scroller);
+    assert.ok(c6Obs, 'Expected C6 observer on scroller');
+    assert.equal(c6Obs.opts.characterData, true);
+    assert.ok(c6Obs.opts.attributeFilter.includes('aria-hidden'));
+
+    // Stream final answer (different text) AND attach message UUID for rekeying
+    assistantMsg.textContent = 'Orchard: forty-seven. Harbor: eighty-six.';
+    assistantUnit.setAttribute('data-chatgpt-search-message-ids', 'msg-asst-final-1');
+    obsCallback();
+    await new Promise(r => setImmediate(r));
+
+    const store = ctx.TOC.StoreManager.getStore();
+    assert.equal(store.has('turn-uuid-1:assistant'), false);
+    assert.equal(store.has('msg-asst-final-1'), true);
+    assert.equal(store.getById('msg-asst-final-1').text, 'Orchard: forty-seven. Harbor: eighty-six.');
+
+    // Live search matches streamed answer-only word "eighty"
+    const li = doc.getElementById('toc-extension').querySelector('li');
+    ui.searchManager.searchInput.value = 'eighty';
+    ui.searchManager.updateSearchResults();
+    assert.equal(li.style.display, '');
+});
+

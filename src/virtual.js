@@ -247,7 +247,7 @@ window.TOC.Virtual = (function () {
             const m = new Map();
             try {
                 for (const msg of store.getAll()) {
-                    m.set(msg.id, `${(msg.text || '').length}:${(msg.answerText || '').length}`);
+                    m.set(msg.id, `${msg.text || ''}\0${msg.answerText || ''}`);
                 }
             } catch (e) { /* ignore */ }
             return m;
@@ -257,7 +257,7 @@ window.TOC.Virtual = (function () {
             try {
                 for (const msg of store.getAll()) {
                     const prev = prevMap.get(msg.id);
-                    const cur = `${(msg.text || '').length}:${(msg.answerText || '').length}`;
+                    const cur = `${msg.text || ''}\0${msg.answerText || ''}`;
                     if (prev !== undefined && prev !== cur) return true;
                 }
             } catch (e) { /* ignore */ }
@@ -307,6 +307,19 @@ window.TOC.Virtual = (function () {
                         const raw = unit.getAttribute(sel.unitMsgIdsAttr);
                         return raw ? (raw.trim().split(/\s+/)[0] || null) : null;
                     };
+                    const rekeyRecord = (oldId, newId) => {
+                        if (!oldId || !newId || oldId === newId || !store.has(oldId) || store.has(newId)) return;
+                        const existing = store.getById(oldId);
+                        if (!existing) return;
+                        store.messages.delete(oldId);
+                        store.messages.set(newId, { ...existing, id: newId, messageId: newId });
+                        store.order = store.order.map(x => x === oldId ? newId : x);
+                        store.uuidSet.delete(oldId);
+                        store.uuidSet.add(newId);
+                        if (existing.promptBarIndex !== null && existing.promptBarIndex !== undefined) {
+                            store.promptBarIndexMap.set(existing.promptBarIndex, newId);
+                        }
+                    };
                     newTurns.forEach(turn => {
                         const turnKey = turn.getAttribute(sel.turnKeyAttr);
                         if (!turnKey) return;
@@ -314,12 +327,14 @@ window.TOC.Virtual = (function () {
                         const userUnit = turn.querySelector(`[${sel.unitKeyAttr}$=":user"]`);
                         const assistantUnit = turn.querySelector(`[${sel.unitKeyAttr}$=":assistant"]`);
                         const userEl = turn.querySelector(sel.userMessageNew) || userUnit;
-                        const assistantEl = turn.querySelector(sel.assistantMessageNew) || assistantUnit;
+                        const assistantEl = turn.querySelector(sel.assistantMessageNew) || assistantUnit || turn.querySelector(sel.assistantMessage);
 
                         if (userEl) {
                             const userMsgId = firstIdOf(userUnit);
                             const text = userEl.textContent.trim() || '[Attachment]';
-                            const id = userMsgId || `${turnKey}:user`;
+                            const fallbackId = `${turnKey}:user`;
+                            if (userMsgId) rekeyRecord(fallbackId, userMsgId);
+                            const id = userMsgId || fallbackId;
                             if (!store.has(id)) {
                                 store.add({
                                     id,
@@ -362,7 +377,9 @@ window.TOC.Virtual = (function () {
                             const assistantMsgId = firstIdOf(assistantUnit);
                             const text = assistantEl.textContent.trim();
                             if (text) {
-                                const id = assistantMsgId || `${turnKey}:assistant`;
+                                const fallbackId = `${turnKey}:assistant`;
+                                if (assistantMsgId) rekeyRecord(fallbackId, assistantMsgId);
+                                const id = assistantMsgId || fallbackId;
                                 if (!store.has(id)) {
                                     store.add({
                                         id,
@@ -379,7 +396,7 @@ window.TOC.Virtual = (function () {
                                     found++;
                                 } else {
                                     const existing = store.getById(id);
-                                    if (existing && text.length > (existing.text || '').length) {
+                                    if (existing && (text.length > (existing.text || '').length || (existing.source === 'c6' && text !== existing.text))) {
                                         store.update(id, { text, offsetTop, turnId: turnKey, messageId: assistantMsgId });
                                     }
                                 }
@@ -558,7 +575,7 @@ window.TOC.Virtual = (function () {
                         } else {
                             const existing = store.getById(id);
                             const newTurnNum2 = turnNum ? parseInt(turnNum, 10) : null;
-                            if (existing && text.length > existing.text.length) {
+                            if (existing && (text.length > existing.text.length || (existing.source === 'c6' && text !== existing.text))) {
                                 store.update(id, { text, offsetTop: turn.offsetTop, turnNumber: newTurnNum2 });
                             } else if (existing && (existing.turnNumber === null || existing.turnNumber === undefined) && newTurnNum2 !== null) {
                                 store.update(id, { turnNumber: newTurnNum2 });
@@ -735,7 +752,7 @@ window.TOC.Virtual = (function () {
             debouncedScanFn = debouncedScan;
 
             observer = new MutationObserver(debouncedScan);
-            observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-is-intersecting'] });
+            observer.observe(target, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-is-intersecting', 'aria-hidden'] });
 
             // Also observe scroll to catch virtualization that doesn't trigger childList
             let lastScrollTop = target ? target.scrollTop : 0;
@@ -771,7 +788,7 @@ window.TOC.Virtual = (function () {
                         console.log('[TOC C6] Re-targeting observer to', (actual.className || actual.tagName || '').slice(0, 60));
                         observer.disconnect();
                         if (observer._scrollTarget) observer._scrollTarget.removeEventListener('scroll', observer._scrollHandler);
-                        observer.observe(actual, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-is-intersecting'] });
+                        observer.observe(actual, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-is-intersecting', 'aria-hidden'] });
                         actual.addEventListener('scroll', scrollHandler, { passive: true });
                         observer._scrollHandler = scrollHandler;
                         observer._scrollTarget = actual;
