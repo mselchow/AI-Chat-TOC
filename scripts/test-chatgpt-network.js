@@ -153,7 +153,8 @@ function setupC3(respond) {
     let pollLocation;
     let nextTimer = 0;
     const timers = new Map();
-    const { Virtual, StoreManager, ConversationIdentity } = load(['store.js', 'chatgpt-api.js', 'virtual.js'], {
+    const storageListeners = [];
+    const { Virtual, StoreManager, ConversationIdentity } = load(['themes.js', 'storage.js', 'store.js', 'chatgpt-api.js', 'virtual.js'], {
         location,
         history: {},
         setInterval: callback => { pollLocation = callback; },
@@ -165,6 +166,12 @@ function setupC3(respond) {
             return nextTimer;
         },
         clearTimeout: timer => timers.delete(timer),
+        browser: {
+            storage: {
+                local: { get: async () => ({ domOnlyMode: false }) },
+                onChanged: { addListener: fn => storageListeners.push(fn) },
+            },
+        },
         document: { querySelectorAll: () => [{ textContent: JSON.stringify({ accessToken: 'stale.bootstrap' }) }] },
         fetch: async (url, { headers, cache }) => {
             const { pathname: path, search } = new URL(url);
@@ -173,6 +180,9 @@ function setupC3(respond) {
             return { url, status, ok: status === 200, json: async () => body };
         },
     });
+    for (const listener of storageListeners) {
+        listener({ domOnlyMode: { newValue: false } }, 'local');
+    }
     return {
         calls,
         fetchConversation: Virtual.C3.fetchConversation,
@@ -550,4 +560,33 @@ test('the API keeps authorization status when its response body misses the deadl
         assert.equal(result.ok, false);
         assert.equal(result.status, status === 200 ? 0 : status);
     }
+});
+
+test('ChatGPT Project and Custom GPT path normalization preserves DOM access while /w/ workspace switch stays blocked', async () => {
+    const c3 = setupC3(path => path === sessionPath
+        ? [200, { accessToken: token, account: { id: account } }]
+        : [200, mapping]);
+    assert.equal(await c3.fetchAndMerge(), 1);
+    const store = c3.getStore();
+    assert.equal(c3.canReadChatDom(), true);
+
+    // /c/<id> <-> /g/g-p-.../c/<id> and project slug rename keep the same chat accessible
+    c3.navigate('/g/g-p-67a1-my-project/c/' + id);
+    assert.equal(c3.canReadChatDom(), true);
+    assert.equal(c3.getStore(), store);
+    assert.equal(store.size(), 1);
+
+    c3.navigate('/g/g-p-67a1-renamed/c/' + id);
+    assert.equal(c3.canReadChatDom(), true);
+    assert.equal(c3.getStore(), store);
+
+    c3.navigate('/c/' + id);
+    assert.equal(c3.canReadChatDom(), true);
+    assert.equal(c3.getStore(), store);
+
+    // Workspace routes (/w/<workspace>/c/<id>) must still isolate and block DOM reading
+    c3.navigate('/w/synthetic-workspace/c/' + id);
+    assert.equal(c3.canReadChatDom(), false);
+    assert.notEqual(c3.getStore(), store);
+    assert.equal(store.size(), 0);
 });

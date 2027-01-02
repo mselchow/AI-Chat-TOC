@@ -53,6 +53,7 @@ const DEFAULT_SETTINGS = {
     themeMode: "system", // light, dark, system
     themes: DEFAULT_THEMES,
     showAnswers: false,
+    domOnlyMode: false,         // Disable ChatGPT API requests and auto-history scrolling on both sites
     // compactMode was REMOVED in v2.0.0 (feature retired): stale stored
     // `compactMode` keys are simply ignored because SETTINGS_KEYS is derived
     // from this object.

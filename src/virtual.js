@@ -31,6 +31,34 @@ window.TOC.Virtual = (function () {
     const contextKey = () => Identity?.getContextKey() || location.href;
     const canReadChatDom = () => Identity?.canReadChatDom() !== false;
 
+    // Explicit mode state machine (fail-closed): no direct extension network
+    // request may run until storage confirms domOnlyMode === false.
+    let modeState = 'unresolved'; // 'unresolved' | 'assisted' | 'dom-only'
+    let modeResolutionPromise = null;
+    let activeSiteKey = null;
+    let activeOnUpdate = null;
+    let activeOnUnavailable = null;
+
+    function ensureModeResolved() {
+        if (modeState !== 'unresolved') return Promise.resolve(modeState);
+        if (modeResolutionPromise) return modeResolutionPromise;
+        const reader = window.TOC.safeStorage?.read;
+        if (typeof reader !== 'function') return Promise.resolve('unresolved');
+        modeResolutionPromise = Promise.resolve()
+            .then(() => reader())
+            .then((result) => {
+                if (modeState === 'unresolved' && result && result.ok === true) {
+                    modeState = result.settings?.domOnlyMode === true ? 'dom-only' : 'assisted';
+                }
+                return modeState;
+            })
+            .catch(() => modeState)
+            .finally(() => {
+                if (modeState === 'unresolved') modeResolutionPromise = null;
+            });
+        return modeResolutionPromise;
+    }
+
     function captureSession() {
         return { context: contextKey(), navGen: currentNavGen };
     }
@@ -89,16 +117,104 @@ window.TOC.Virtual = (function () {
             if (el) return el;
             return document.querySelector(sel.scrollContainerFallback) || document.querySelector('main') || document.body;
         }
+        if (siteKey === 'gemini') {
+            // New React Gemini UI (2026-12): the chat scroller is a
+            // `div.base-ui-disable-scrollbar` inside [data-test-id="chat-container"].
+            // The old Angular UI uses <infinite-scroller class="chat-history">.
+            try {
+                const chatRoot = document.querySelector('[data-test-id="chat-container"]');
+                if (chatRoot) {
+                    const candidates = [chatRoot, ...chatRoot.querySelectorAll('*')];
+                    const scrollables = candidates.filter((el) => {
+                        try {
+                            const oy = getComputedStyle(el).overflowY;
+                            if (oy !== 'auto' && oy !== 'scroll') return false;
+                            if (el.clientHeight <= 0) return false;
+                            return el.scrollHeight > el.clientHeight + 20;
+                        } catch (e) { return false; }
+                    });
+                    if (scrollables.length > 0) {
+                        const turnSel = '[data-test-id="user-query"], [data-testid="user-query"], [data-test-id="model-response"], [data-testid="model-response"], user-query';
+                        const withTurns = scrollables.filter((el) => {
+                            try { return !!el.querySelector(turnSel); } catch (e) { return false; }
+                        });
+                        const pool = withTurns.length > 0 ? withTurns : scrollables;
+                        pool.sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
+                        return pool[0];
+                    }
+                }
+            } catch (e) { /* fall through to configured selectors */ }
+        }
         const siteSel = SELECTORS[siteKey];
         if (siteSel && siteSel.scrollContainer) {
-            const el = document.querySelector(siteSel.scrollContainer);
-            if (el) return el;
+            const candidates = siteSel.scrollContainer.split(',').map(s => s.trim()).filter(Boolean);
+            let firstVisible = null;
+            let firstExisting = null;
+            let firstScrollable = null;
+            for (const s of candidates) {
+                try {
+                    const matches = Array.from(document.querySelectorAll(s));
+                    for (const el of matches) {
+                        if (!firstExisting) firstExisting = el;
+                        const visible = el.clientHeight > 0 || el.offsetParent !== null;
+                        if (visible && !firstVisible) firstVisible = el;
+                        const scrollable = el.scrollHeight > el.clientHeight + 20;
+                        if (visible && scrollable) return el;
+                        if (scrollable && !firstScrollable) firstScrollable = el;
+                    }
+                } catch (e) { /* ignore invalid selector */ }
+            }
+            if (firstScrollable) return firstScrollable;
+            if (firstVisible) return firstVisible;
+            if (firstExisting) return firstExisting;
         }
-        return document.querySelector('main') || document.body;
+        return document.querySelector('main, [role="main"]') || document.body;
     };
-    const isVirtualized = (container) => {
+    const isVirtualized = (container, siteKey) => {
         if (!container) return false;
-        return container.scrollHeight / container.clientHeight > 5;
+        const ratio = siteKey === 'gemini' ? 1.5 : 5;
+        return container.scrollHeight / Math.max(1, container.clientHeight) > ratio;
+    };
+    const flashTargetOverlay = (el, contextGuard) => {
+        // Fixed-position OVERLAY avoids mutating host DOM (immune to React/plane re-renders).
+        try {
+            if (!el) return;
+            const DURATION_MS = 1600;
+            const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+            let accent = '#10a37f';
+            try {
+                const panel = document.getElementById('toc-extension');
+                if (panel) {
+                    accent = getComputedStyle(panel).getPropertyValue('--toc-accent').trim() || accent;
+                }
+            } catch (e) { /* default accent */ }
+            document.querySelectorAll('.toc-nav-flash-overlay').forEach(o => o.remove());
+            const overlay = document.createElement('div');
+            overlay.className = 'toc-nav-flash-overlay';
+            overlay.style.setProperty('--toc-nav-flash-color', accent, 'important');
+            document.body.appendChild(overlay);
+            const start = performance.now();
+            const tick = () => {
+                try {
+                    if ((contextGuard && !contextGuard()) || !el.isConnected) { overlay.remove(); return; }
+                    const r = el.getBoundingClientRect();
+                    const vh = window.innerHeight || 900;
+                    const top = Math.max(-16, r.top - 4);
+                    const bottom = Math.min(vh + 16, r.bottom + 4);
+                    overlay.style.left = `${r.left - 4}px`;
+                    overlay.style.top = `${top}px`;
+                    overlay.style.width = `${r.width + 8}px`;
+                    overlay.style.height = `${Math.max(0, bottom - top)}px`;
+                    const t = (performance.now() - start) / DURATION_MS;
+                    overlay.style.opacity = String(reduceMotion ? 1 : Math.max(0, 1 - t));
+                    if (performance.now() - start >= DURATION_MS) { overlay.remove(); return; }
+                    requestAnimationFrame(tick);
+                } catch (e) {
+                    try { overlay.remove(); } catch (e2) { /* ignore */ }
+                }
+            };
+            requestAnimationFrame(tick);
+        } catch (e) { /* ignore */ }
     };
 
     // -------------------------------------------------------------------------
@@ -131,7 +247,7 @@ window.TOC.Virtual = (function () {
             const m = new Map();
             try {
                 for (const msg of store.getAll()) {
-                    m.set(msg.id, (msg.text || '').length);
+                    m.set(msg.id, `${msg.text || ''}\0${msg.answerText || ''}`);
                 }
             } catch (e) { /* ignore */ }
             return m;
@@ -140,8 +256,9 @@ window.TOC.Virtual = (function () {
         function hasTextUpgraded(prevMap, store) {
             try {
                 for (const msg of store.getAll()) {
-                    const prevLen = prevMap.get(msg.id);
-                    if (prevLen !== undefined && (msg.text || '').length > prevLen) return true;
+                    const prev = prevMap.get(msg.id);
+                    const cur = `${msg.text || ''}\0${msg.answerText || ''}`;
+                    if (prev !== undefined && prev !== cur) return true;
                 }
             } catch (e) { /* ignore */ }
             return false;
@@ -190,6 +307,19 @@ window.TOC.Virtual = (function () {
                         const raw = unit.getAttribute(sel.unitMsgIdsAttr);
                         return raw ? (raw.trim().split(/\s+/)[0] || null) : null;
                     };
+                    const rekeyRecord = (oldId, newId) => {
+                        if (!oldId || !newId || oldId === newId || !store.has(oldId) || store.has(newId)) return;
+                        const existing = store.getById(oldId);
+                        if (!existing) return;
+                        store.messages.delete(oldId);
+                        store.messages.set(newId, { ...existing, id: newId, messageId: newId });
+                        store.order = store.order.map(x => x === oldId ? newId : x);
+                        store.uuidSet.delete(oldId);
+                        store.uuidSet.add(newId);
+                        if (existing.promptBarIndex !== null && existing.promptBarIndex !== undefined) {
+                            store.promptBarIndexMap.set(existing.promptBarIndex, newId);
+                        }
+                    };
                     newTurns.forEach(turn => {
                         const turnKey = turn.getAttribute(sel.turnKeyAttr);
                         if (!turnKey) return;
@@ -197,12 +327,14 @@ window.TOC.Virtual = (function () {
                         const userUnit = turn.querySelector(`[${sel.unitKeyAttr}$=":user"]`);
                         const assistantUnit = turn.querySelector(`[${sel.unitKeyAttr}$=":assistant"]`);
                         const userEl = turn.querySelector(sel.userMessageNew) || userUnit;
-                        const assistantEl = turn.querySelector(sel.assistantMessageNew) || assistantUnit;
+                        const assistantEl = turn.querySelector(sel.assistantMessageNew) || assistantUnit || turn.querySelector(sel.assistantMessage);
 
                         if (userEl) {
                             const userMsgId = firstIdOf(userUnit);
                             const text = userEl.textContent.trim() || '[Attachment]';
-                            const id = userMsgId || `${turnKey}:user`;
+                            const fallbackId = `${turnKey}:user`;
+                            if (userMsgId) rekeyRecord(fallbackId, userMsgId);
+                            const id = userMsgId || fallbackId;
                             if (!store.has(id)) {
                                 store.add({
                                     id,
@@ -245,7 +377,9 @@ window.TOC.Virtual = (function () {
                             const assistantMsgId = firstIdOf(assistantUnit);
                             const text = assistantEl.textContent.trim();
                             if (text) {
-                                const id = assistantMsgId || `${turnKey}:assistant`;
+                                const fallbackId = `${turnKey}:assistant`;
+                                if (assistantMsgId) rekeyRecord(fallbackId, assistantMsgId);
+                                const id = assistantMsgId || fallbackId;
                                 if (!store.has(id)) {
                                     store.add({
                                         id,
@@ -262,7 +396,7 @@ window.TOC.Virtual = (function () {
                                     found++;
                                 } else {
                                     const existing = store.getById(id);
-                                    if (existing && text.length > (existing.text || '').length) {
+                                    if (existing && (text.length > (existing.text || '').length || (existing.source === 'c6' && text !== existing.text))) {
                                         store.update(id, { text, offsetTop, turnId: turnKey, messageId: assistantMsgId });
                                     }
                                 }
@@ -441,7 +575,7 @@ window.TOC.Virtual = (function () {
                         } else {
                             const existing = store.getById(id);
                             const newTurnNum2 = turnNum ? parseInt(turnNum, 10) : null;
-                            if (existing && text.length > existing.text.length) {
+                            if (existing && (text.length > existing.text.length || (existing.source === 'c6' && text !== existing.text))) {
                                 store.update(id, { text, offsetTop: turn.offsetTop, turnNumber: newTurnNum2 });
                             } else if (existing && (existing.turnNumber === null || existing.turnNumber === undefined) && newTurnNum2 !== null) {
                                 store.update(id, { turnNumber: newTurnNum2 });
@@ -471,6 +605,57 @@ window.TOC.Virtual = (function () {
                         }
                     });
                 }
+            } else if (key === 'gemini' && window.TOC.dom && typeof window.TOC.dom.extractGeminiQueries === 'function') {
+                const geminiItems = window.TOC.dom.extractGeminiQueries();
+                const textCounts = new Map();
+                let dirtiedSort = false;
+                for (const q of geminiItems) {
+                    let uid;
+                    if (q.turnId) {
+                        uid = `msg-gemini-${q.turnId}`;
+                    } else {
+                        const slug = (q.text || '').slice(0, 28).replace(/\W/g, '');
+                        const occ = (textCounts.get(slug) || 0) + 1;
+                        textCounts.set(slug, occ);
+                        uid = `msg-gemini-${slug}-${occ}`;
+                    }
+                    if (!store.has(uid)) {
+                        store.add({
+                            id: uid,
+                            role: 'user',
+                            text: q.text,
+                            isTruncated: false,
+                            promptBarIndex: null,
+                            turnId: q.turnId || null,
+                            messageId: uid,
+                            offsetTop: q.offsetTop,
+                            answerText: q.answer || '',
+                            source: 'c6',
+                        });
+                        found++;
+                    } else {
+                        const existing = store.getById(uid);
+                        if (existing) {
+                            const patch = {};
+                            if (q.text && q.text !== '[Attachment]' && q.text !== existing.text) {
+                                if (!existing.text || existing.text === '[Attachment]' || q.text.length >= existing.text.length) {
+                                    patch.text = q.text;
+                                }
+                            }
+                            if (q.answer && q.answer !== existing.answerText) {
+                                if (!existing.answerText || q.answer.length >= existing.answerText.length) {
+                                    patch.answerText = q.answer;
+                                }
+                            }
+                            if (typeof q.offsetTop === 'number' && !isNaN(q.offsetTop) && existing.offsetTop !== q.offsetTop) {
+                                patch.offsetTop = q.offsetTop;
+                                dirtiedSort = true;
+                            }
+                            if (Object.keys(patch).length > 0) store.update(uid, patch);
+                        }
+                    }
+                }
+                if (dirtiedSort) store.sort();
             } else {
                 // Other platforms: generic scan
                 const userMsgs = document.querySelectorAll(sel.userMessage);
@@ -567,7 +752,7 @@ window.TOC.Virtual = (function () {
             debouncedScanFn = debouncedScan;
 
             observer = new MutationObserver(debouncedScan);
-            observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-is-intersecting'] });
+            observer.observe(target, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-is-intersecting', 'aria-hidden'] });
 
             // Also observe scroll to catch virtualization that doesn't trigger childList
             let lastScrollTop = target ? target.scrollTop : 0;
@@ -590,22 +775,31 @@ window.TOC.Virtual = (function () {
                 observer._scrollTarget = target;
             }
 
-            // If we fell back to body, try re-targeting after SPA mount
-            if (target === document.body) {
-                setTimeout(() => {
+            // If we fell back to body or an unscrollable wrapper, retry re-targeting across slow SPA boots
+            let observedTarget = target;
+            if (observedTarget === document.body || observedTarget.scrollHeight <= observedTarget.clientHeight + 20) {
+                const tryRetarget = () => {
                     if (!isCurrentSession(session)) return;
                     if (!observer) return;
                     const actual = findScrollContainer(siteKey);
-                    if (actual && actual !== document.body) {
-                        console.log('[TOC C6] Re-targeting observer to', actual.className.slice(0, 60));
+                    const betterScrollable = actual && actual !== observedTarget && actual !== document.body
+                        && (actual.scrollHeight > actual.clientHeight + 20 || observedTarget === document.body);
+                    if (betterScrollable) {
+                        console.log('[TOC C6] Re-targeting observer to', (actual.className || actual.tagName || '').slice(0, 60));
                         observer.disconnect();
                         if (observer._scrollTarget) observer._scrollTarget.removeEventListener('scroll', observer._scrollHandler);
-                        observer.observe(actual, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-is-intersecting'] });
+                        observer.observe(actual, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-is-intersecting', 'aria-hidden'] });
                         actual.addEventListener('scroll', scrollHandler, { passive: true });
                         observer._scrollHandler = scrollHandler;
                         observer._scrollTarget = actual;
+                        observedTarget = actual;
+                        scanCurrent(siteKey, session);
+                        guardedFire(session, store);
                     }
-                }, 2000);
+                };
+                for (const delay of [1000, 2500, 5000]) {
+                    setTimeout(tryRetarget, delay);
+                }
             }
         };
 
@@ -771,18 +965,159 @@ window.TOC.Virtual = (function () {
                 return;
             }
 
-            const virtualized = isVirtualized(container);
+            if (modeState === 'unresolved') {
+                await ensureModeResolved();
+                if (scanGen !== myGen || scanAbort || !isCurrentSession(scanSession)) {
+                    if (ceilingTimer && scanGen === myGen) { clearTimeout(ceilingTimer); ceilingTimer = null; }
+                    if (scanGen === myGen) { isScanning = false; isPaused = false; scanAbort = false; }
+                    return;
+                }
+            }
+            if (modeState === 'dom-only') {
+                const added = C6.scanCurrent(siteKey, scanSession);
+                if (ceilingTimer && scanGen === myGen) { clearTimeout(ceilingTimer); ceilingTimer = null; }
+                if (scanGen === myGen && isCurrentSession(scanSession)) {
+                    isScanning = false;
+                    isPaused = false;
+                    scanAbort = false;
+                    if (onComplete) onComplete(added, { domOnly: true });
+                }
+                return;
+            }
+
+            const gemSel = SELECTORS.gemini || {};
+            const S = window.TOC.scroll;
+            let totalFound = 0;
+            const startTime = performance.now();
+            let savedTop = 0;
+            try { savedTop = S ? S.getLogical(container) : container.scrollTop; } catch (e) { /* ignore */ }
+            if (siteKey === 'gemini') {
+                const turnSel = gemSel.turnContainer || '.conversation-container, .conversation-turn';
+                const userSel = gemSel.userMessage || "[data-test-id='user-query'], [data-testid='user-query'], user-query, .user-message, .query";
+                const countOuterUsers = () => {
+                    const raw = Array.from(document.querySelectorAll(userSel));
+                    if (raw.length <= 1) return raw.length;
+                    return raw.filter((el) => !raw.some((other) => other !== el && other.contains(el))).length;
+                };
+                const countTurns = () => {
+                    const legacy = document.querySelectorAll(turnSel).length;
+                    if (legacy > 0) return legacy;
+                    return countOuterUsers();
+                };
+
+                // Save a turn-wrapper anchor so prepended 10-turn batches shifting scrollTop restore accurately
+                let savedTurnEl = null;
+                try {
+                    const cr = container.getBoundingClientRect();
+                    const midY = cr.top + cr.height / 2;
+                    const allUsers = Array.from(document.querySelectorAll(userSel));
+                    let bestDist = Infinity;
+                    for (const u of allUsers) {
+                        const r = u.getBoundingClientRect();
+                        const d = Math.abs((r.top + r.height / 2) - midY);
+                        if (d < bestDist) { bestDist = d; savedTurnEl = u; }
+                    }
+                } catch (e) { /* ignore */ }
+
+                const handleVisibilityGem = () => {
+                    if (document.hidden && isScanning) {
+                        isPaused = true;
+                        if (onProgress) onProgress({ paused: true });
+                    } else if (!document.hidden && isPaused) {
+                        isPaused = false;
+                        if (onProgress) onProgress({ paused: false });
+                    }
+                };
+                document.addEventListener('visibilitychange', handleVisibilityGem);
+
+                try {
+                    totalFound += C6.scanCurrent(siteKey, scanSession);
+                    if (onProgress) onProgress({ step: 0, total: 40, found: store.getUserMessages().length, scrollTop: 0 });
+
+                    const maxBatches = 40;
+                    let prevContainers = countTurns();
+
+                    for (let batch = 0; batch < maxBatches; batch++) {
+                        if (scanAbort || scanGen !== myGen) break;
+                        if (scanSession && !isCurrentSession(scanSession)) break;
+                        while (isPaused && !scanAbort && scanGen === myGen) {
+                            await new Promise(r => setTimeout(r, 500));
+                        }
+                        if (scanAbort || scanGen !== myGen) break;
+
+                        // Pulse away from 0 then back to 0 so <infinite-scroller> always sees a threshold crossing
+                        container.scrollTo({ top: 80, behavior: 'instant' });
+                        await nextFrame();
+                        container.scrollTo({ top: 0, behavior: 'instant' });
+                        const roundDeadline = performance.now() + 3500;
+                        let batchArrived = false;
+
+                        while (!scanAbort && scanGen === myGen && performance.now() < roundDeadline) {
+                            await nextFrame();
+                            await new Promise(r => setTimeout(r, 90));
+                            if (scanAbort || scanGen !== myGen) break;
+                            if (scanSession && !isCurrentSession(scanSession)) break;
+
+                            // Count newly-mounted turn batches rather than content-visibility height expansion
+                            const curContainers = countTurns();
+                            if (curContainers > prevContainers) {
+                                await new Promise(r => setTimeout(r, 150));
+                                batchArrived = true;
+                                break;
+                            }
+                        }
+
+                        const batchAdded = C6.scanCurrent(siteKey, scanSession);
+                        totalFound += batchAdded;
+                        const liveCount = Math.max(store.getUserMessages().length, countOuterUsers());
+                        if (onProgress) {
+                            onProgress({
+                                step: batch + 1,
+                                total: maxBatches,
+                                found: liveCount,
+                                scrollTop: 0,
+                                batchArrived,
+                            });
+                        }
+
+                        prevContainers = countTurns();
+                        if (!batchArrived) break;
+                    }
+
+                    if (scanGen === myGen && !scanAbort && (!scanSession || isCurrentSession(scanSession))) {
+                        store.sort();
+                        store.isFullyScanned = true;
+                    }
+                } finally {
+                    document.removeEventListener('visibilitychange', handleVisibilityGem);
+                    if (scanGen === myGen && !scanAbort && (!scanSession || isCurrentSession(scanSession))) {
+                        try {
+                            if (savedTurnEl && savedTurnEl.isConnected) {
+                                savedTurnEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+                            } else {
+                                container.scrollTo({ top: savedTop, behavior: 'instant' });
+                            }
+                        } catch (e) { /* ignore */ }
+                    }
+                    await nextFrame();
+                    if (scanGen === myGen && (!scanSession || isCurrentSession(scanSession))) {
+                        if (ceilingTimer) { clearTimeout(ceilingTimer); ceilingTimer = null; }
+                        isScanning = false;
+                        isPaused = false;
+                        scanAbort = false;
+                        if (onComplete) onComplete(totalFound);
+                    }
+                }
+                return;
+            }
+
+            const virtualized = isVirtualized(container, siteKey);
             console.log(`[TOC C7] Starting scan for ${siteKey}, virtualized: ${virtualized}, height: ${container.scrollHeight}, viewport: ${container.clientHeight}`);
 
             // UUID-anchor save (Trap 8)
-            const S = window.TOC.scroll;
             let savedAnchorId = null;
             let savedAnchorIndex = null;
-            // Track the LOGICAL position (0 = oldest) so restore works in both
-            // layouts — the native scrollTop is negative on the new UI.
-            let savedTop = 0;
             try {
-                savedTop = S ? S.getLogical(container) : container.scrollTop;
                 const viewportCenter = savedTop + container.clientHeight / 2;
                 const turnSel = document.querySelector(SELECTORS.chatgpt.turnContainerNew)
                     ? SELECTORS.chatgpt.turnContainerNew
@@ -812,8 +1147,6 @@ window.TOC.Virtual = (function () {
             } catch (e) { console.debug('[TOC C7] Anchor save failed', e); }
 
             const seenIds = new Set(store.getUuidSet());
-            let totalFound = 0;
-            const startTime = performance.now();
 
             // Small chat path: single capture, no scroll (instant)
             if (!virtualized) {
@@ -1089,8 +1422,8 @@ window.TOC.Virtual = (function () {
 
             } finally {
                 document.removeEventListener('visibilitychange', handleVisibility);
-                // Restore by UUID (Trap 8) only in the thread that was scanned.
-                const sameContext = isCurrentSession(scanSession);
+                // Restore by UUID only when scan wasn't aborted or superseded in another context.
+                const sameContext = scanGen === myGen && !scanAbort && isCurrentSession(scanSession);
                 if (sameContext && savedAnchorId) {
                     const anchorEl = document.querySelector(`[data-turn-key="${savedAnchorId}"]`)
                         || document.querySelector(`[data-turn-id="${savedAnchorId}"]`);
@@ -1424,53 +1757,7 @@ window.TOC.Virtual = (function () {
             return null;
         };
 
-        const flash = (el) => {
-            // v2.0.0: the landing highlight is a fixed-position OVERLAY on our
-            // own <div> instead of a class on the host's turn element. The old
-            // class approach mutated host DOM and died silently whenever React
-            // re-rendered the turn mid-flash (virtualizers re-render constantly
-            // after a jump lands). The overlay follows the target with rAF and
-            // self-removes; the host DOM is never touched.
-            try {
-                const DURATION_MS = 1600;
-                const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-                let accent = '#10a37f';
-                try {
-                    const panel = document.getElementById('toc-extension');
-                    if (panel) {
-                        accent = getComputedStyle(panel).getPropertyValue('--toc-accent').trim() || accent;
-                    }
-                } catch (e) { /* default accent */ }
-                document.querySelectorAll('.toc-nav-flash-overlay').forEach(o => o.remove());
-                const overlay = document.createElement('div');
-                overlay.className = 'toc-nav-flash-overlay';
-                overlay.style.setProperty('--toc-nav-flash-color', accent, 'important');
-                document.body.appendChild(overlay);
-                const start = performance.now();
-                const tick = () => {
-                    try {
-                        if (jumpContext !== contextKey() || !el.isConnected) { overlay.remove(); return; }
-                        const r = el.getBoundingClientRect();
-                        // Clamp tall turns (~45k px) near viewport bounds so the
-                        // browser doesn't allocate a huge offscreen layer.
-                        const vh = window.innerHeight || 900;
-                        const top = Math.max(-16, r.top - 4);
-                        const bottom = Math.min(vh + 16, r.bottom + 4);
-                        overlay.style.left = `${r.left - 4}px`;
-                        overlay.style.top = `${top}px`;
-                        overlay.style.width = `${r.width + 8}px`;
-                        overlay.style.height = `${Math.max(0, bottom - top)}px`;
-                        const t = (performance.now() - start) / DURATION_MS;
-                        overlay.style.opacity = String(reduceMotion ? 1 : Math.max(0, 1 - t));
-                        if (performance.now() - start >= DURATION_MS) { overlay.remove(); return; }
-                        requestAnimationFrame(tick);
-                    } catch (e) {
-                        try { overlay.remove(); } catch (e2) { /* ignore */ }
-                    }
-                };
-                requestAnimationFrame(tick);
-            } catch (e) { /* ignore */ }
-        };
+        const flash = (el) => flashTargetOverlay(el, () => jumpContext === contextKey());
 
         const finish = (el) => {
             if (!el || !stillActive()) return false;
@@ -1499,6 +1786,7 @@ window.TOC.Virtual = (function () {
             // 1. Fast path — already mounted.
             let el = findEl(msg);
             if (el) return finish(el);
+            if (modeState === 'dom-only') return abort('dom-only-unmounted');
 
             const vh = container.clientHeight || 600;
             const total = (typeof store.apiTotal === 'number' && store.apiTotal > 1) ? store.apiTotal : null;
@@ -1936,6 +2224,16 @@ window.TOC.Virtual = (function () {
                 // -----------------------------------------------------------------
                 // LEGACY UI
                 // -----------------------------------------------------------------
+                if (modeState === 'dom-only') {
+                    const mountedEl = findMsgElement(msg);
+                    if (mountedEl) {
+                        mountedEl.scrollIntoView({ behavior: 'instant', block: 'start' });
+                        flashTargetOverlay(mountedEl);
+                        return true;
+                    }
+                    this.lastAbortReason = 'dom-only-unmounted';
+                    return false;
+                }
                 // ChatGPT: use prompt bars for user, 2-step for assistant.
                 // barIdx derivation: stored promptBarIndex first, then turnNumber
                 // parity ((n-1)/2 for odd user turns), then sequence position.
@@ -2077,7 +2375,20 @@ window.TOC.Virtual = (function () {
             state.token = null;
         };
 
+        const clearAuth = () => {
+            if (auth) {
+                clearToken(auth);
+                auth.pendingToken = null;
+                auth.identity = null;
+                auth = null;
+            }
+        };
+
         const syncAuthScope = () => {
+            if (modeState !== 'assisted') {
+                clearAuth();
+                return null;
+            }
             const ref = chatgptApi.conversationRef();
             const scope = pageActive && ref?.kind === 'c' ? contextKey() : null;
             if (auth && auth.scope !== scope) {
@@ -2358,7 +2669,7 @@ window.TOC.Virtual = (function () {
         };
 
         const fetchConversation = async (session = captureSession()) => {
-            if (!pageActive || !isCurrentSession(session)) return null;
+            if (modeState !== 'assisted' || !pageActive || !isCurrentSession(session)) return null;
             const ref = chatgptApi.conversationRef();
             if (!ref) return null;
             const { id: convId, kind } = ref;
@@ -2433,7 +2744,7 @@ window.TOC.Virtual = (function () {
                     }
                 }
 
-                if (!data || !pageActive || !isCurrentSession(session)) return null;
+                if (!data || modeState !== 'assisted' || !pageActive || !isCurrentSession(session)) return null;
 
                 // Parse
                 let messages = [];
@@ -2517,12 +2828,12 @@ window.TOC.Virtual = (function () {
         };
 
         const fetchAndMerge = async (session = captureSession(), onUnavailable) => {
-            if (!isChatGPTConversationPage() || !isCurrentSession(session)) return 0;
+            if (modeState !== 'assisted' || !isChatGPTConversationPage() || !isCurrentSession(session)) return 0;
             const store = StoreManager.getStore();
             const messages = await fetchConversation(session);
-            if (!isCurrentSession(session) || StoreManager.getStore() !== store) return 0;
+            if (modeState !== 'assisted' || !isCurrentSession(session) || StoreManager.getStore() !== store) return 0;
             if (!messages) {
-                if (chatgptApi.conversationRef()?.kind === 'c') onUnavailable?.();
+                if (modeState === 'assisted' && chatgptApi.conversationRef()?.kind === 'c') onUnavailable?.();
                 return 0;
             }
             if (messages.length === 0) return 0;
@@ -2579,17 +2890,74 @@ window.TOC.Virtual = (function () {
             }
         };
 
-        return { fetchConversation, fetchAndMerge, isChatGPTConversationPage, onContextChange: () => { syncAuthScope(); } };
+        return { fetchConversation, fetchAndMerge, isChatGPTConversationPage, clearAuth, onContextChange: () => { syncAuthScope(); } };
     })();
+
+    const makeGuardedUpdate = (session, onUpdate) => () => {
+        if (!isCurrentSession(session)) return;
+        try {
+            if (typeof onUpdate === 'function') onUpdate();
+        } catch (e) { /* ignore */ }
+    };
 
     // Route paths and observed identity changes invalidate every reader.
     // Permalink query changes preserve the current route context.
     Identity?.onContextChange(() => {
+        chatgptApi?.abortAll?.();
         C3.onContextChange();
         currentNavGen++;
         activeJumpToken++;
         C6.stop();
         C7.abort();
+    });
+
+    // Register ONE module-level storage listener for cross-tab domOnlyMode switches.
+    window.TOC.safeStorage?.onChanged?.((updates) => {
+        if (!updates || !Object.hasOwn(updates, 'domOnlyMode')) return;
+        const nextMode = updates.domOnlyMode === true ? 'dom-only' : 'assisted';
+        if (nextMode === modeState) return;
+        modeState = nextMode;
+
+        if (nextMode === 'dom-only') {
+            chatgptApi?.abortAll?.();
+            C3.clearAuth();
+            currentNavGen++;
+            activeJumpToken++;
+            C7.abort();
+            C6.stop();
+            StoreManager.resetStore();
+            try {
+                if (window.TOC.uiInstance && typeof window.TOC.uiInstance.clearRenderedRows === 'function') {
+                    window.TOC.uiInstance.clearRenderedRows();
+                } else {
+                    const tocEl = document.getElementById('toc-extension');
+                    const list = tocEl && tocEl.querySelector('ul');
+                    if (list && typeof list.replaceChildren === 'function') list.replaceChildren();
+                }
+            } catch (e) { /* ignore */ }
+            if (activeSiteKey) {
+                const session = captureSession();
+                const guardedUpdate = makeGuardedUpdate(session, activeOnUpdate);
+                C6.start(activeSiteKey, guardedUpdate, session);
+            }
+            return;
+        }
+
+        // Transition to 'assisted' (from 'dom-only' or 'unresolved')
+        currentNavGen++;
+        if (activeSiteKey) {
+            const session = captureSession();
+            const guardedUpdate = makeGuardedUpdate(session, activeOnUpdate);
+            C6.stop();
+            C6.start(activeSiteKey, guardedUpdate, session);
+            if (activeSiteKey === 'chatgpt') {
+                C3.fetchAndMerge(session, activeOnUnavailable).then((count) => {
+                    if (count > 0 && isCurrentSession(session) && modeState === 'assisted') {
+                        guardedUpdate();
+                    }
+                }).catch(() => { /* ignore */ });
+            }
+        }
     });
 
     // -------------------------------------------------------------------------
@@ -2603,40 +2971,50 @@ window.TOC.Virtual = (function () {
         findScrollContainer,
         isVirtualized,
         waitForElement,
-        // Start DOM indexing and schedule the ChatGPT API merge.
+        getMode: () => modeState,
+        isDomOnlyMode: () => modeState === 'dom-only',
+        // Start DOM indexing, resolve mode fail-closed, and schedule the ChatGPT API merge.
         async init(siteKey, onUpdate, onUnavailable) {
             currentNavGen++;
             const session = captureSession();
+            activeSiteKey = siteKey;
+            activeOnUpdate = onUpdate;
+            activeOnUnavailable = onUnavailable;
             console.log(`[TOC Virtual] Init for ${siteKey} (gen ${session.navGen})`);
-            const guardedUpdate = () => {
-                if (!isCurrentSession(session)) return;
-                try {
-                    if (typeof onUpdate === 'function') onUpdate();
-                } catch (e) { /* ignore */ }
-            };
+            const guardedUpdate = makeGuardedUpdate(session, onUpdate);
 
             if (!isCurrentSession(session)) return;
 
             C6.start(siteKey, guardedUpdate, session);
 
-            // C3 covers ChatGPT conversations and shared chats.
-            if (siteKey === 'chatgpt') {
+            const mode = await ensureModeResolved();
+            if (!isCurrentSession(session)) return;
+
+            // C3 covers ChatGPT conversations and shared chats in assisted mode only.
+            if (siteKey === 'chatgpt' && mode === 'assisted') {
                 setTimeout(async () => {
                     try {
-                        if (!isCurrentSession(session)) return;
+                        if (!isCurrentSession(session) || modeState !== 'assisted') return;
                         const count = await C3.fetchAndMerge(session, onUnavailable);
-                        if (count > 0) guardedUpdate();
+                        if (count > 0 && isCurrentSession(session) && modeState === 'assisted') guardedUpdate();
                     } catch (e) { /* ignore */ }
                 }, 1000);
             }
         },
         destroy() {
-            // Invalidate current generation + cancel pending C6/C7
+            // Invalidate current generation + abort active requests + cancel pending C6/C7
             currentNavGen++;
+            activeJumpToken++;
+            chatgptApi?.abortAll?.();
+            C3.clearAuth();
+            activeSiteKey = null;
+            activeOnUpdate = null;
+            activeOnUnavailable = null;
             C6.stop();
             C7.abort();
         },
         // Exposed for router/tests
+        flashTarget: flashTargetOverlay,
         _isCurrentSession: isCurrentSession,
         _captureSession: captureSession,
         _getNavGen: () => currentNavGen,

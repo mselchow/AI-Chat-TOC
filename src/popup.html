@@ -138,7 +138,7 @@
                     <div class="setting-card">
                         <div class="setting-info">
                             <span class="setting-label">Sticky / Docked Mode</span>
-                            <span class="setting-desc">Pin the panel to a screen edge &amp; show pin button in TOC</span>
+                            <span class="setting-desc">Dock the panel side-by-side beside the chat (or use the pin button in TOC)</span>
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" id="toggle-sticky-enabled">
@@ -177,6 +177,17 @@
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" id="toggle-show-answers">
+                            <span class="toggle-slider"></span>
+                        </label>
+                    </div>
+
+                    <div class="setting-card">
+                        <div class="setting-info">
+                            <span class="setting-label">DOM-only mode (loaded messages only)</span>
+                            <span class="setting-desc">Disable ChatGPT API requests and automatic history scrolling; scroll manually for older turns</span>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="toggle-dom-only-mode">
                             <span class="toggle-slider"></span>
                         </label>
                     </div>

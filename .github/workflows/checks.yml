@@ -20,14 +20,5 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Check JavaScript syntax
-        run: git ls-files -z '*.js' | xargs -0 -n 1 node --check
-
-      - name: Build Firefox ZIP
-        run: pwsh -NoProfile -File ./build.ps1
-
-      - name: Check Firefox ZIP
-        run: unzip -t firefox.zip
-
-      - name: Check Firefox package scope and references
-        run: python3 scripts/check-firefox-package.py firefox.zip
+      - name: Run Firefox verification suite
+        run: bash scripts/verify.sh
